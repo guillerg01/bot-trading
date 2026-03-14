@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import asdict
+
+from ai.predictor import MLPredictor
+from backtesting.engine import BacktestEngine
+from bot.telegram_bot import TelegramController
+from config.settings import AppSettings, load_settings
+from data.market_fetcher import BybitMarketFetcher, CoinExMarketFetcher, KuCoinMarketFetcher
+from data.news_fetcher import CryptoPanicNewsFetcher
+from data.rss_news_fetcher import RssNewsFetcher
+from db.repository import TradeRepository
+from run_cycle import run_paper_cycle
+from strategy.strategy import evaluate_signal
+from trading.exchange_api import ExchangeAdapter
+from trading.order_manager import PaperOrderManager
+
+
+def _build_fetcher(settings: AppSettings):
+    if settings.market_provider == "coinex":
+        return CoinExMarketFetcher(settings.coinex_base_url)
+    if settings.market_provider == "kucoin":
+        return KuCoinMarketFetcher(settings.kucoin_base_url)
+    return BybitMarketFetcher(settings.bybit_base_url)
+
+
+def main() -> None:
+    settings = load_settings()
+    parser = build_parser()
+    args = parser.parse_args()
+
+    repository = TradeRepository(settings.database_url)
+    fetcher = _build_fetcher(settings)
+    exchange = ExchangeAdapter(fetcher)
+
+    if args.command == "init-db":
+        repository.create_tables()
+        print("Database initialized")
+        return
+
+    repository.create_tables()
+
+    if args.command == "signal":
+        candles = exchange.get_recent_candles(settings.symbol, settings.interval, settings.candle_limit)
+        signal = evaluate_signal(candles)
+        print(json.dumps(asdict(signal), indent=2))
+        return
+
+    if args.command == "backtest":
+        candles = exchange.get_recent_candles(settings.symbol, settings.interval, settings.candle_limit)
+        engine = BacktestEngine(
+            initial_capital=settings.initial_capital,
+            risk_per_trade=settings.risk_per_trade,
+            max_position_pct=settings.max_position_pct,
+            stop_loss_pct=settings.stop_loss_pct,
+            take_profit_pct=settings.take_profit_pct,
+        )
+        result = engine.run(candles)
+        payload = {
+            "total_profit": result.total_profit,
+            "win_rate": result.win_rate,
+            "profit_factor": result.profit_factor,
+            "max_drawdown": result.max_drawdown,
+            "expectancy": result.expectancy,
+            "sharpe_ratio": result.sharpe_ratio,
+            "trades": len(result.trades),
+        }
+        print(json.dumps(payload, indent=2))
+        return
+
+    if settings.cryptopanic_api_key:
+        news_fetcher = CryptoPanicNewsFetcher(
+            settings.cryptopanic_base_url,
+            settings.cryptopanic_api_key,
+        )
+    else:
+        news_fetcher = RssNewsFetcher()
+    predictor = MLPredictor(horizon=5, min_samples=100)
+
+    if args.command == "paper-cycle":
+        result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor)
+        print(json.dumps(result, indent=2))
+        return
+
+    if args.command == "signal-full":
+        result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor)
+        if not result.get("ok"):
+            print(json.dumps(result, indent=2))
+            return
+        s = result["signal"]
+        print("--- SIGNAL COMPLETO (tecnico + noticias + ML) ---")
+        print(f"Accion: {s['action']}  Score: {s['score']:.2f}")
+        print(f"Razones: {', '.join(s['reasons'])}")
+        print(f"Sentimiento noticias: {result.get('sentiment_score')}")
+        print(f"ML entrenado: {result.get('predictor_fitted')}  Prob. subida: {result.get('ml_prob_up')}")
+        print(f"Velas en DB: {result.get('candles_stored')}")
+        print(f"Ejecucion: {result['execution']['action']} - {result['execution']['message']}")
+        print("-----------------------------------------------")
+        return
+
+    if args.command == "test":
+        import time
+        print("Inicializando DB...")
+        repository.create_tables()
+        print("Ejecutando 3 ciclos (cada 2s) para ver senal, entrenamiento y ejecucion.\n")
+        for i in range(3):
+            result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor)
+            if not result.get("ok"):
+                print(f"Ciclo {i+1}: ERROR - {result}")
+                continue
+            s = result["signal"]
+            ex = result["execution"]
+            print(f"[Ciclo {i+1}] Senal: {s['action']} (score={s['score']:.2f}) | "
+                  f"Sentimiento: {result.get('sentiment_score')} | "
+                  f"ML entrenado: {result.get('predictor_fitted')} prob_up: {result.get('ml_prob_up')} | "
+                  f"Velas DB: {result.get('candles_stored')} | "
+                  f"Ejecucion: {ex['action']} - {ex['message']}")
+            if i < 2:
+                time.sleep(2)
+        print("\nListo. Para ver ultimas senales: python -m main paper-cycle (o revisar tabla signal_events en la DB).")
+        return
+
+    if args.command == "telegram":
+        if not settings.telegram_bot_token:
+            raise ValueError("TELEGRAM_BOT_TOKEN is required for telegram mode")
+        controller = TelegramController(
+            token=settings.telegram_bot_token,
+            allowed_chat_id=settings.telegram_allowed_chat_id,
+            repository=repository,
+            symbol=settings.symbol,
+            settings=settings,
+            exchange=exchange,
+            news_fetcher=news_fetcher,
+            predictor=predictor,
+        )
+        app = controller.build_application()
+        app.run_polling()
+        return
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Trading bot MVP")
+    parser.add_argument(
+        "command",
+        choices=["init-db", "signal", "signal-full", "backtest", "paper-cycle", "test", "telegram"],
+        help="Execution mode",
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    main()

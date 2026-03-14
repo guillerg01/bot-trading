@@ -1,0 +1,81 @@
+COMO PROBAR QUE EL SISTEMA FUNCIONA
+==================================
+
+1. PREPARAR LA BASE DE DATOS
+   En la raiz del proyecto (con el .env configurado):
+
+   python -m main init-db
+
+   Crea las tablas (ohlcv_candles, paper_trades, signal_events, runtime_state).
+
+
+2. GENERAR UNA SENAL SOLO TECNICA (sin noticias ni ML)
+   Usa precios del exchange y calcula RSI, MACD, EMA, volumen:
+
+   python -m main signal
+
+   Salida: JSON con "action" (BUY/SELL/HOLD), "score", "reasons", "indicators".
+
+
+3. GENERAR SENAL COMPLETA (tecnico + noticias RSS + ML)
+   Descarga velas, las guarda en DB, obtiene sentimiento de noticias,
+   entrena el predictor si hay suficientes velas y genera la senal.
+   Tambien ejecuta un ciclo de paper trading y guarda el evento:
+
+   python -m main signal-full
+
+   Salida: resumen legible con accion, score, razones, sentimiento,
+   si el ML esta entrenado, probabilidad de subida y ejecucion (BUY/SELL/HOLD).
+
+
+4. VER ENTRENAMIENTO Y VARIOS CICLOS (recomendado)
+   Ejecuta 3 ciclos seguidos cada 2 segundos para ver como se llena la DB,
+   se entrena el predictor y se generan senales:
+
+   python -m main test
+
+   En el primer ciclo suele aparecer "ML entrenado: False" si aun no hay
+   suficientes velas; tras guardar 250 velas, en el segundo ciclo ya
+   "ML entrenado: True" y "prob_up" con valor. Cada linea muestra:
+   senal, sentimiento, estado del ML, velas almacenadas y ejecucion.
+
+
+5. UN SOLO CICLO DE PAPER TRADING (con todo el detalle en JSON)
+
+   python -m main paper-cycle
+
+   Devuelve JSON con ok, signal, execution, candles_stored,
+   predictor_fitted, sentiment_score, ml_prob_up.
+
+
+6. BACKTEST (simulacion con historico)
+   Usa las mismas reglas de compra/venta sobre velas pasadas y muestra
+   metricas (profit, win rate, drawdown, etc.):
+
+   python -m main backtest
+
+
+7. TELEGRAM (bot 24/7)
+   Si tienes TELEGRAM_BOT_TOKEN y TELEGRAM_ALLOWED_CHAT_ID en .env:
+
+   python -m main telegram
+
+   En el grupo de Telegram (el servidor queda encendido y atento al canal):
+   - El servidor SIEMPRE guarda velas en la BD para el ML y reentrena el modelo cada ~300 velas nuevas; cuando reentrena, publica en el grupo: "ML reentrenado: PAR | N velas en DB | modelo actualizado."
+   - /pair BTC-USDT: fija el par actual y descarga hasta 3000 velas; ese par se anade a la lista de recopilacion.
+   - /addpair ETH-USDT: anade otro par a la lista; el servidor recopila datos de todos los pares en cada ciclo y nunca para de aprender.
+   - /watchlist: muestra la lista de pares y cuantas velas hay en DB por cada uno.
+   - /analyze o /analyze ETH-USDT: analiza el par (actual o el que indiques), responde con prediccion (COMPRAR/VENDER, entrada, objetivo, stop loss, confianza).
+   - /startbot: ademas de lo anterior, si detecta senal BUY/SELL con buena confianza la envia al grupo. Cooldown 30 min por par+accion.
+   - /balance, /profit, /trades, /status, /stopbot.
+
+
+RESUMEN RAPIDO
+--------------
+  init-db       -> crear tablas
+  signal        -> senal solo tecnica (no guarda nada)
+  signal-full   -> senal completa + un ciclo paper + guarda en DB
+  test          -> 3 ciclos mostrando entrenamiento y senales
+  paper-cycle   -> un ciclo completo (JSON)
+  backtest      -> simulacion historica
+  telegram      -> arrancar bot; en el grupo /pair luego /startbot para ver todo el proceso

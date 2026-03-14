@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from db.repository import TradeRepository
+from strategy.risk import build_risk_plan
+from strategy.strategy import Signal
+
+
+@dataclass(slots=True)
+class ExecutionResult:
+    action: str
+    message: str
+
+
+class PaperOrderManager:
+    def __init__(
+        self,
+        repository: TradeRepository,
+        initial_capital: float,
+        risk_per_trade: float,
+        max_position_pct: float,
+        stop_loss_pct: float,
+        take_profit_pct: float,
+    ) -> None:
+        self.repository = repository
+        self.initial_capital = initial_capital
+        self.risk_per_trade = risk_per_trade
+        self.max_position_pct = max_position_pct
+        self.stop_loss_pct = stop_loss_pct
+        self.take_profit_pct = take_profit_pct
+
+    def process_signal(
+        self,
+        symbol: str,
+        signal: Signal,
+        market_price: float,
+        occurred_at: datetime | None = None,
+    ) -> ExecutionResult:
+        occurred_at = occurred_at or datetime.now(UTC)
+        open_trade = self.repository.get_open_trade(symbol)
+
+        if open_trade is not None:
+            risk_close = self._maybe_close_from_risk(open_trade.id, open_trade.stop_loss_price, open_trade.take_profit_price, market_price, occurred_at)
+            if risk_close is not None:
+                return risk_close
+            if signal.action == "SELL":
+                trade = self.repository.close_trade(open_trade.id, market_price, "signal_sell", occurred_at)
+                pnl = (trade.exit_price - trade.entry_price) * trade.quantity
+                return ExecutionResult("SELL", f"Closed trade #{trade.id} with pnl {pnl:.2f}")
+            return ExecutionResult("HOLD", "Open trade already active")
+
+        if signal.action != "BUY":
+            return ExecutionResult("HOLD", "No buy signal and no open trade")
+
+        capital = self.current_capital()
+        plan = build_risk_plan(
+            capital=capital,
+            entry_price=market_price,
+            risk_per_trade=self.risk_per_trade,
+            stop_loss_pct=self.stop_loss_pct,
+            take_profit_pct=self.take_profit_pct,
+            max_position_pct=self.max_position_pct,
+        )
+        if plan.quantity <= 0:
+            return ExecutionResult("HOLD", "Risk plan returned zero quantity")
+
+        trade = self.repository.open_trade(
+            symbol=symbol,
+            quantity=plan.quantity,
+            entry_price=market_price,
+            stop_loss_price=plan.stop_loss_price,
+            take_profit_price=plan.take_profit_price,
+            opened_at=occurred_at,
+        )
+        return ExecutionResult(
+            "BUY",
+            f"Opened trade #{trade.id} qty={trade.quantity:.6f} entry={trade.entry_price:.2f}",
+        )
+
+    def current_capital(self) -> float:
+        summary = self.repository.performance_summary()
+        return self.initial_capital + summary.realized_pnl
+
+    def _maybe_close_from_risk(
+        self,
+        trade_id: int,
+        stop_loss_price: float,
+        take_profit_price: float,
+        market_price: float,
+        occurred_at: datetime,
+    ) -> ExecutionResult | None:
+        if market_price <= stop_loss_price:
+            trade = self.repository.close_trade(trade_id, stop_loss_price, "stop_loss", occurred_at)
+            pnl = (trade.exit_price - trade.entry_price) * trade.quantity
+            return ExecutionResult("SELL", f"Stop loss triggered on trade #{trade.id} pnl {pnl:.2f}")
+        if market_price >= take_profit_price:
+            trade = self.repository.close_trade(trade_id, take_profit_price, "take_profit", occurred_at)
+            pnl = (trade.exit_price - trade.entry_price) * trade.quantity
+            return ExecutionResult("SELL", f"Take profit triggered on trade #{trade.id} pnl {pnl:.2f}")
+        return None

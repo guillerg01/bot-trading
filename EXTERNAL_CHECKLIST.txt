@@ -1,0 +1,39 @@
+LISTADO POR PASOS - LO QUE TIENES QUE CONSEGUIR POR FUERA DEL CODIGO
+======================================================================
+
+FASE 1 - INFRESTRUCTURA
+-----------------------
+1. Crear cuenta en GitHub y activar GitHub Student Developer Pack (education.github.com/pack con email academico o documento).
+2. Reclamar creditos: DigitalOcean (100 USD), Microsoft Azure (creditos estudiantes), y opcional Heroku.
+3. Crear base de datos PostgreSQL: cuenta en Supabase (supabase.com), crear proyecto y copiar DATABASE_URL (formato postgresql+psycopg://...).
+
+FASE 2 - DATOS DE MERCADO (sin API key)
+--------------------------------------
+4. Por defecto el bot usa Bybit (MARKET_PROVIDER=bybit). Bybit permite obtener precios/velas por API publica sin cuenta ni API key. Con VPN desde Cuba suele funcionar. Si prefieres KuCoin cuando tengas acceso: MARKET_PROVIDER=kucoin y KUCOIN_BASE_URL.
+5. Para trading real en el futuro: cuenta en Bybit (u otro), API Key con permiso Trade, sin Withdrawal. No obligatorio para paper trading.
+
+FASE 3 - NOTICIAS
+-----------------
+6. Por defecto el bot usa RSS gratuito (CoinDesk, Cointelegraph): sin registro ni API key, sin limites estrictos. Opcional: si quieres CryptoPanic, registrarse en cryptopanic.com, pedir API Key y poner CRYPTOPANIC_API_KEY en .env.
+
+FASE 4 - TELEGRAM
+-----------------
+7. Abrir Telegram, buscar @BotFather, comando /newbot, seguir pasos y anotar el token. Poner en TELEGRAM_BOT_TOKEN.
+8. Para restringir quien usa el bot: enviar un mensaje al bot, luego abrir en navegador https://api.telegram.org/bot<TOKEN>/getUpdates y buscar "chat":{"id": ...}. Ese id poner en TELEGRAM_ALLOWED_CHAT_ID.
+
+FASE 5 - SERVIDOR Y VPN
+-----------------------
+9. Si usas VPS (DigitalOcean/Azure): crear droplet o VM, instalar Python 3.11+, PostgreSQL client libs, clonar repo y configurar .env.
+10. Si operas desde Cuba: tener VPN estable para que el bot pueda llamar a Bybit, RSS y Telegram sin bloqueos.
+
+FASE 6 - DINERO REAL (solo cuando todo este probado)
+----------------------------------------------------
+11. Hacer backtest (python -m main backtest) y paper trading varias semanas (comando paper-cycle o telegram + startbot).
+12. Cuando estes conforme: empezar con capital minimo (ej. 50-100 USD) en el exchange y, si el codigo lo soporta en el futuro, anadir API keys de trading con permisos solo de trade.
+
+RESUMEN DE CLAVES/CREDENCIALES A CONSEGUIR
+-----------------------------------------
+- DATABASE_URL (Supabase u otro PostgreSQL).
+- TELEGRAM_BOT_TOKEN (BotFather).
+- TELEGRAM_ALLOWED_CHAT_ID (getUpdates).
+- Opcional: CRYPTOPANIC_API_KEY (noticias; si no, se usa RSS gratis). Opcional trading real: API keys del exchange.
