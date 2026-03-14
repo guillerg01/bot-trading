@@ -19,6 +19,7 @@ from strategy.indicators import (
 class Signal:
     action: str
     score: float
+    strategy_score: float
     reasons: list[str]
     indicators: dict[str, float]
     sentiment_score: float | None = None
@@ -34,6 +35,7 @@ def evaluate_signal(
         return Signal(
             action="HOLD",
             score=0.0,
+            strategy_score=0.0,
             reasons=["Not enough candles for EMA50 and MACD stability"],
             indicators={},
             sentiment_score=sentiment_score,
@@ -57,6 +59,7 @@ def evaluate_signal(
         return Signal(
             action="HOLD",
             score=0.0,
+            strategy_score=0.0,
             reasons=["Indicators not ready"],
             indicators={},
             sentiment_score=sentiment_score,
@@ -71,35 +74,52 @@ def evaluate_signal(
     bearish_cross = prev_macd >= prev_signal and current_macd < current_signal
     trend_up = ema20 > ema50
     trend_down = ema20 < ema50
-    adx_strong = adx is not None and adx > 20
+    adx_strong = adx is not None and adx > 22
+    rsi_not_overbought = rsi14 < 65
+    rsi_not_oversold = rsi14 > 35
 
     buy_checks = {
         "RSI oversold (<40)": rsi14 < 40,
+        "RSI not overbought (<65)": rsi_not_overbought,
         "MACD bullish cross": bullish_cross,
         "EMA20 above EMA50": trend_up,
         "Volume spike": volume_spike,
-        "ADX trend strong (>20)": adx_strong,
+        "ADX trend (>22)": adx_strong,
     }
     sell_checks = {
         "RSI overbought (>60)": rsi14 > 60,
+        "RSI not oversold (>35)": rsi_not_oversold,
         "MACD bearish cross": bearish_cross,
         "EMA20 below EMA50": trend_down,
-        "ADX trend strong (>20)": adx_strong,
+        "ADX trend (>22)": adx_strong,
     }
 
-    buy_score = sum(1 for is_true in buy_checks.values() if is_true) / len(buy_checks)
-    sell_score = sum(1 for is_true in sell_checks.values() if is_true) / len(sell_checks)
+    strategy_buy = sum(1 for is_true in buy_checks.values() if is_true) / len(buy_checks)
+    strategy_sell = sum(1 for is_true in sell_checks.values() if is_true) / len(sell_checks)
 
+    if not rsi_not_overbought:
+        strategy_buy = 0.0
+    if not rsi_not_oversold:
+        strategy_sell = 0.0
+
+    sentiment_bonus_buy = 0.0
+    sentiment_bonus_sell = 0.0
     if sentiment_score is not None:
         if sentiment_score > 0.2:
-            buy_score = min(1.0, buy_score + 0.15)
+            sentiment_bonus_buy = 0.06
         elif sentiment_score < -0.2:
-            sell_score = min(1.0, sell_score + 0.15)
+            sentiment_bonus_sell = 0.06
+
+    ml_bonus_buy = 0.0
+    ml_bonus_sell = 0.0
     if ml_prob_up is not None:
-        if ml_prob_up > 0.6:
-            buy_score = min(1.0, buy_score + 0.1)
-        elif ml_prob_up < 0.4:
-            sell_score = min(1.0, sell_score + 0.1)
+        if ml_prob_up > 0.62:
+            ml_bonus_buy = 0.05
+        elif ml_prob_up < 0.38:
+            ml_bonus_sell = 0.05
+
+    buy_score = min(1.0, strategy_buy * 0.89 + sentiment_bonus_buy + ml_bonus_buy)
+    sell_score = min(1.0, strategy_sell * 0.89 + sentiment_bonus_sell + ml_bonus_sell)
 
     indicators = {
         "ema20": float(ema20),
@@ -112,19 +132,21 @@ def evaluate_signal(
         "volume_avg20": float(volume_avg),
     }
 
-    if buy_score >= 0.75:
+    if buy_score >= 0.8:
         return Signal(
             action="BUY",
             score=buy_score,
+            strategy_score=strategy_buy,
             reasons=[reason for reason, is_true in buy_checks.items() if is_true],
             indicators=indicators,
             sentiment_score=sentiment_score,
             ml_prob_up=ml_prob_up,
         )
-    if sell_score >= 2 / 3:
+    if sell_score >= 0.72:
         return Signal(
             action="SELL",
             score=sell_score,
+            strategy_score=strategy_sell,
             reasons=[reason for reason, is_true in sell_checks.items() if is_true],
             indicators=indicators,
             sentiment_score=sentiment_score,
@@ -133,6 +155,7 @@ def evaluate_signal(
     return Signal(
         action="HOLD",
         score=max(buy_score, sell_score),
+        strategy_score=max(strategy_buy, strategy_sell),
         reasons=["No edge strong enough in current candle"],
         indicators=indicators,
         sentiment_score=sentiment_score,

@@ -4,18 +4,22 @@ import argparse
 import json
 from dataclasses import asdict
 
+from ai.outcome_feedback import OutcomeFeedback
 from ai.predictor import MLPredictor
 from backtesting.engine import BacktestEngine
 from bot.telegram_bot import TelegramController
 from config.settings import AppSettings, load_settings
 from data.market_fetcher import BybitMarketFetcher, CoinExMarketFetcher, KuCoinMarketFetcher
 from data.news_fetcher import CryptoPanicNewsFetcher
+from data.rate_limit import RateLimiter
 from data.rss_news_fetcher import RssNewsFetcher
 from db.repository import TradeRepository
 from run_cycle import run_paper_cycle
 from strategy.strategy import evaluate_signal
 from trading.exchange_api import ExchangeAdapter
 from trading.order_manager import PaperOrderManager
+
+MAX_CANDLES_PER_REQUEST = 1000
 
 
 def _build_fetcher(settings: AppSettings):
@@ -33,7 +37,8 @@ def main() -> None:
 
     repository = TradeRepository(settings.database_url)
     fetcher = _build_fetcher(settings)
-    exchange = ExchangeAdapter(fetcher)
+    rate_limiter = RateLimiter(settings.api_request_delay_seconds)
+    exchange = ExchangeAdapter(fetcher, rate_limiter)
 
     if args.command == "init-db":
         repository.create_tables()
@@ -43,19 +48,23 @@ def main() -> None:
     repository.create_tables()
 
     if args.command == "signal":
-        candles = exchange.get_recent_candles(settings.symbol, settings.interval, settings.candle_limit)
+        limit = max(settings.candle_limit, MAX_CANDLES_PER_REQUEST)
+        candles = exchange.get_recent_candles(settings.symbol, settings.interval, limit)
         signal = evaluate_signal(candles)
         print(json.dumps(asdict(signal), indent=2))
         return
 
     if args.command == "backtest":
-        candles = exchange.get_recent_candles(settings.symbol, settings.interval, settings.candle_limit)
+        limit = max(settings.candle_limit, MAX_CANDLES_PER_REQUEST)
+        candles = exchange.get_recent_candles(settings.symbol, settings.interval, limit)
         engine = BacktestEngine(
             initial_capital=settings.initial_capital,
             risk_per_trade=settings.risk_per_trade,
             max_position_pct=settings.max_position_pct,
             stop_loss_pct=settings.stop_loss_pct,
             take_profit_pct=settings.take_profit_pct,
+            commission_pct=settings.commission_pct,
+            slippage_pct=settings.slippage_pct,
         )
         result = engine.run(candles)
         payload = {
@@ -65,6 +74,9 @@ def main() -> None:
             "max_drawdown": result.max_drawdown,
             "expectancy": result.expectancy,
             "sharpe_ratio": result.sharpe_ratio,
+            "sortino_ratio": result.sortino_ratio,
+            "avg_win": result.avg_win,
+            "avg_loss": result.avg_loss,
             "trades": len(result.trades),
         }
         print(json.dumps(payload, indent=2))
@@ -76,16 +88,18 @@ def main() -> None:
             settings.cryptopanic_api_key,
         )
     else:
-        news_fetcher = RssNewsFetcher()
+        news_fetcher = RssNewsFetcher(delay_between_feeds_seconds=settings.news_fetch_delay_seconds)
     predictor = MLPredictor(horizon=5, min_samples=100)
+    predictor.load_state(repository)
+    outcome_feedback = OutcomeFeedback(repository)
 
     if args.command == "paper-cycle":
-        result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor)
+        result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor, outcome_feedback)
         print(json.dumps(result, indent=2))
         return
 
     if args.command == "signal-full":
-        result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor)
+        result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor, outcome_feedback)
         if not result.get("ok"):
             print(json.dumps(result, indent=2))
             return
@@ -106,7 +120,7 @@ def main() -> None:
         repository.create_tables()
         print("Ejecutando 3 ciclos (cada 2s) para ver senal, entrenamiento y ejecucion.\n")
         for i in range(3):
-            result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor)
+            result = run_paper_cycle(settings, exchange, repository, news_fetcher, predictor, outcome_feedback)
             if not result.get("ok"):
                 print(f"Ciclo {i+1}: ERROR - {result}")
                 continue
@@ -134,6 +148,7 @@ def main() -> None:
             exchange=exchange,
             news_fetcher=news_fetcher,
             predictor=predictor,
+            outcome_feedback=outcome_feedback,
         )
         app = controller.build_application()
         app.run_polling()

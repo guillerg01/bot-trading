@@ -25,6 +25,9 @@ class BacktestResult:
     max_drawdown: float
     expectancy: float
     sharpe_ratio: float
+    sortino_ratio: float
+    avg_win: float
+    avg_loss: float
     trades: list[BacktestTrade]
 
 
@@ -36,12 +39,16 @@ class BacktestEngine:
         max_position_pct: float,
         stop_loss_pct: float,
         take_profit_pct: float,
+        commission_pct: float = 0.001,
+        slippage_pct: float = 0.0005,
     ) -> None:
         self.initial_capital = initial_capital
         self.risk_per_trade = risk_per_trade
         self.max_position_pct = max_position_pct
         self.stop_loss_pct = stop_loss_pct
         self.take_profit_pct = take_profit_pct
+        self.commission_pct = commission_pct
+        self.slippage_pct = slippage_pct
 
     def run(self, candles: list[Candle]) -> BacktestResult:
         capital = self.initial_capital
@@ -57,8 +64,10 @@ class BacktestEngine:
                 stop_loss_hit = candle.low <= open_position["stop_loss_price"]
                 take_profit_hit = candle.high >= open_position["take_profit_price"]
                 if stop_loss_hit or take_profit_hit:
-                    exit_price = open_position["take_profit_price"] if take_profit_hit else open_position["stop_loss_price"]
-                    pnl = (exit_price - open_position["entry_price"]) * open_position["quantity"]
+                    raw_exit = open_position["take_profit_price"] if take_profit_hit else open_position["stop_loss_price"]
+                    exit_price = raw_exit * (1 - self.slippage_pct)
+                    exit_commission = open_position["quantity"] * exit_price * self.commission_pct
+                    pnl = (exit_price - open_position["entry_price"]) * open_position["quantity"] - open_position["entry_commission"] - exit_commission
                     capital += pnl
                     trades.append(
                         BacktestTrade(
@@ -73,23 +82,29 @@ class BacktestEngine:
 
             signal = evaluate_signal(history)
             if open_position is None and signal.action == "BUY":
+                entry_price_raw = candle.close
+                entry_price = entry_price_raw * (1 + self.slippage_pct)
                 plan = build_risk_plan(
                     capital=capital,
-                    entry_price=candle.close,
+                    entry_price=entry_price,
                     risk_per_trade=self.risk_per_trade,
                     stop_loss_pct=self.stop_loss_pct,
                     take_profit_pct=self.take_profit_pct,
                     max_position_pct=self.max_position_pct,
                 )
+                entry_commission = plan.quantity * entry_price * self.commission_pct
                 open_position = {
-                    "entry_price": candle.close,
+                    "entry_price": entry_price,
                     "quantity": plan.quantity,
                     "stop_loss_price": plan.stop_loss_price,
                     "take_profit_price": plan.take_profit_price,
+                    "entry_commission": entry_commission,
                 }
             elif open_position is not None and signal.action == "SELL":
-                exit_price = candle.close
-                pnl = (exit_price - open_position["entry_price"]) * open_position["quantity"]
+                raw_exit = candle.close
+                exit_price = raw_exit * (1 - self.slippage_pct)
+                exit_commission = open_position["quantity"] * exit_price * self.commission_pct
+                pnl = (exit_price - open_position["entry_price"]) * open_position["quantity"] - open_position["entry_commission"] - exit_commission
                 capital += pnl
                 trades.append(
                     BacktestTrade(
@@ -109,12 +124,14 @@ class BacktestEngine:
 
         if open_position is not None:
             last_close = candles[-1].close
-            pnl = (last_close - open_position["entry_price"]) * open_position["quantity"]
+            exit_price = last_close * (1 - self.slippage_pct)
+            exit_commission = open_position["quantity"] * exit_price * self.commission_pct
+            pnl = (exit_price - open_position["entry_price"]) * open_position["quantity"] - open_position["entry_commission"] - exit_commission
             capital += pnl
             trades.append(
                 BacktestTrade(
                     entry_price=open_position["entry_price"],
-                    exit_price=last_close,
+                    exit_price=exit_price,
                     quantity=open_position["quantity"],
                     pnl=pnl,
                     reason="forced_close",
@@ -122,6 +139,7 @@ class BacktestEngine:
             )
             equity_curve.append(capital)
 
+        avg_win, avg_loss = _avg_win_loss(trades)
         return BacktestResult(
             total_profit=capital - self.initial_capital,
             win_rate=_win_rate(trades),
@@ -129,6 +147,9 @@ class BacktestEngine:
             max_drawdown=_max_drawdown(equity_curve),
             expectancy=_expectancy(trades),
             sharpe_ratio=_sharpe_ratio(equity_curve),
+            sortino_ratio=_sortino_ratio(equity_curve),
+            avg_win=avg_win,
+            avg_loss=avg_loss,
             trades=trades,
         )
 
@@ -170,19 +191,41 @@ def _expectancy(trades: list[BacktestTrade]) -> float:
     return (win_probability * average_win) - (loss_probability * average_loss)
 
 
-def _sharpe_ratio(equity_curve: list[float]) -> float:
-    if len(equity_curve) < 2:
-        return 0.0
+def _equity_returns(equity_curve: list[float]) -> list[float]:
     returns = []
     for previous, current in zip(equity_curve[:-1], equity_curve[1:], strict=True):
         if previous == 0:
             continue
         returns.append((current - previous) / previous)
+    return returns
+
+
+def _sharpe_ratio(equity_curve: list[float]) -> float:
+    returns = _equity_returns(equity_curve)
     if len(returns) < 2:
         return 0.0
     average_return = sum(returns) / len(returns)
-    variance = sum((value - average_return) ** 2 for value in returns) / (len(returns) - 1)
-    standard_deviation = sqrt(variance)
-    if standard_deviation == 0:
+    variance = sum((r - average_return) ** 2 for r in returns) / (len(returns) - 1)
+    std = sqrt(variance)
+    return average_return / std if std else 0.0
+
+
+def _sortino_ratio(equity_curve: list[float]) -> float:
+    returns = _equity_returns(equity_curve)
+    if len(returns) < 2:
         return 0.0
-    return average_return / standard_deviation
+    average_return = sum(returns) / len(returns)
+    downside = [r for r in returns if r < 0]
+    if not downside:
+        return average_return if average_return > 0 else 0.0
+    downside_var = sum(r * r for r in downside) / len(downside)
+    downside_std = sqrt(downside_var)
+    return average_return / downside_std if downside_std else 0.0
+
+
+def _avg_win_loss(trades: list[BacktestTrade]) -> tuple[float, float]:
+    winners = [t.pnl for t in trades if t.pnl > 0]
+    losers = [t.pnl for t in trades if t.pnl < 0]
+    avg_win = sum(winners) / len(winners) if winners else 0.0
+    avg_loss = abs(sum(losers) / len(losers)) if losers else 0.0
+    return avg_win, avg_loss

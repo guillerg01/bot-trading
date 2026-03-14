@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pickle
 from dataclasses import dataclass
 
 from strategy.indicators import (
@@ -148,7 +149,10 @@ class MLPredictor:
             from sklearn.preprocessing import StandardScaler
         except ImportError:
             return None, None
-        return LogisticRegression(max_iter=500, random_state=42), StandardScaler()
+        return (
+            LogisticRegression(max_iter=800, random_state=42, class_weight="balanced"),
+            StandardScaler(),
+        )
 
     def fit(
         self,
@@ -156,6 +160,7 @@ class MLPredictor:
         volumes: list[float],
         highs: list[float] | None = None,
         lows: list[float] | None = None,
+        outcome_feedback: "OutcomeFeedback | None" = None,
     ) -> bool:
         model, scaler = self._get_model_and_scaler()
         if model is None or scaler is None:
@@ -184,6 +189,11 @@ class MLPredictor:
             y.append(label)
         if len(X) < 30:
             return False
+        feat_len = len(X[0])
+        if outcome_feedback is not None:
+            for vec in outcome_feedback.get_loser_vectors(expected_length=feat_len, max_vectors=150):
+                X.append(vec)
+                y.append(0)
         X_scaled = scaler.fit_transform(X)
         model.fit(X_scaled, y)
         self._model = model
@@ -204,3 +214,26 @@ class MLPredictor:
     @property
     def is_fitted(self) -> bool:
         return self._model is not None and self._scaler is not None
+
+    def save_state(self, repository: "TradeRepository", symbol: str, interval: str = "1hour") -> bool:
+        if self._model is None or self._scaler is None:
+            return False
+        try:
+            model_blob = pickle.dumps(self._model)
+            scaler_blob = pickle.dumps(self._scaler)
+            repository.save_ml_state(symbol=symbol, interval=interval, model_blob=model_blob, scaler_blob=scaler_blob)
+            return True
+        except Exception:
+            return False
+
+    def load_state(self, repository: "TradeRepository") -> bool:
+        try:
+            row = repository.load_ml_state()
+            if row is None:
+                return False
+            _symbol, _interval, model_blob, scaler_blob = row
+            self._model = pickle.loads(model_blob)
+            self._scaler = pickle.loads(scaler_blob)
+            return True
+        except Exception:
+            return False

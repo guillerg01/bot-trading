@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from telegram import Update
 from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes
 
+from ai.outcome_feedback import OutcomeFeedback
 from ai.predictor import MLPredictor
 from config.settings import AppSettings
 from data.news_fetcher import CryptoPanicNewsFetcher
@@ -20,6 +21,48 @@ from run_cycle import (
     run_paper_cycle,
 )
 from trading.exchange_api import ExchangeAdapter
+
+
+def _format_status(
+    result: dict | None,
+    symbol: str,
+    loop_seconds: int,
+    signal_sent: bool,
+    train_msg: str | None,
+) -> str:
+    lines = ["--- Estado del bot ---"]
+    if train_msg:
+        lines.append(train_msg)
+    if result is None or not result.get("ok"):
+        reason = result.get("reason", "error") if result else "sin datos"
+        lines.append(f"Estado: Sin datos ({reason})")
+        lines.append(f"Par: {symbol}")
+        lines.append(f"Proximo ciclo en {loop_seconds}s")
+        lines.append("----------------------")
+        return "\n".join(lines)
+    s = result.get("signal", {})
+    action = s.get("action", "HOLD")
+    candles_stored = result.get("candles_stored", 0)
+    ml_ok = result.get("predictor_fitted", False)
+    exec_action = (result.get("execution") or {}).get("action", "")
+    strategy_score = float(s.get("strategy_score", 0))
+    n_cond = max(0, min(6, round(strategy_score * 6)))
+    if signal_sent:
+        lines.append(f"Estado: Senal {action} enviada al grupo")
+    elif action != "HOLD":
+        lines.append(
+            f"Estado: Senal {action} detectada (no enviada: condiciones estrategia {n_cond}/6)"
+        )
+    else:
+        lines.append("Estado: Esperando senal (buscando estrategia: RSI, MACD, EMA, ADX)")
+    lines.append(f"Par: {symbol}")
+    lines.append(f"Velas en DB: {candles_stored}")
+    lines.append(f"ML: {'entrenado' if ml_ok else 'sin entrenar'}")
+    if exec_action:
+        lines.append(f"Ultima ejecucion: {exec_action}")
+    lines.append(f"Proximo ciclo en {loop_seconds}s")
+    lines.append("----------------------")
+    return "\n".join(lines)
 
 
 @dataclass(slots=True)
@@ -38,6 +81,7 @@ class TelegramController:
         exchange: ExchangeAdapter,
         news_fetcher: CryptoPanicNewsFetcher | RssNewsFetcher | None,
         predictor: MLPredictor | None,
+        outcome_feedback: OutcomeFeedback | None = None,
     ) -> None:
         self.token = token
         self.allowed_chat_id = allowed_chat_id
@@ -47,7 +91,9 @@ class TelegramController:
         self.exchange = exchange
         self.news_fetcher = news_fetcher
         self.predictor = predictor
-        self.status = BotStatus(running=False)
+        self.outcome_feedback = outcome_feedback
+        self.status = BotStatus(running=True)
+        self._last_status_sent_at: float = 0.0
 
     def build_application(self) -> Application:
         application = ApplicationBuilder().token(self.token).build()
@@ -80,17 +126,35 @@ class TelegramController:
 
     async def _main_loop_job(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = context.job.data.get("chat_id") if context.job and context.job.data else None
+        train_msg = None
+        result = None
+        signal_sent = False
         try:
             train_msg = data_collect_and_train(
                 self.settings,
                 self.exchange,
                 self.repository,
                 self.predictor,
+                self.outcome_feedback,
             )
             if chat_id and train_msg:
                 await context.bot.send_message(chat_id=chat_id, text=train_msg)
 
             if not self.status.running:
+                if chat_id:
+                    interval_sec = self.settings.telegram_status_interval_seconds
+                    now_mono = time.monotonic()
+                    if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
+                        paused = (
+                            "--- Estado del bot ---\n"
+                            "Estado: En pausa (stopbot)\n"
+                            f"Par: {self._current_pair()}\n"
+                            f"Proximo ciclo en {self.settings.loop_seconds}s\n"
+                            "Use /startbot para reanudar.\n"
+                            "----------------------"
+                        )
+                        await context.bot.send_message(chat_id=chat_id, text=paused)
+                        self._last_status_sent_at = now_mono
                 return
             result = run_paper_cycle(
                 self.settings,
@@ -98,21 +162,43 @@ class TelegramController:
                 self.repository,
                 self.news_fetcher,
                 self.predictor,
+                self.outcome_feedback,
             )
-            if not chat_id or not result.get("ok"):
-                return
-            s = result.get("signal", {})
-            action = s.get("action", "HOLD")
-            score = float(s.get("score", 0))
-            if action in ("BUY", "SELL") and score >= 0.6:
-                cooldown_key = "last_alert"
-                now = int(time.time() // 60)
-                last = self.repository.get_runtime_flag(cooldown_key)
-                key = f"{result.get('symbol')}_{action}_{now // 30}"
-                if last != key:
-                    self.repository.set_runtime_flag(cooldown_key, key)
-                    msg = format_prediction(result)
-                    await context.bot.send_message(chat_id=chat_id, text=msg)
+            if chat_id:
+                symbol = result.get("symbol", self._current_pair()) if result else self._current_pair()
+                if not result.get("ok"):
+                    interval_sec = self.settings.telegram_status_interval_seconds
+                    now_mono = time.monotonic()
+                    if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
+                        status_text = _format_status(
+                            result, symbol, self.settings.loop_seconds, False, train_msg
+                        )
+                        await context.bot.send_message(chat_id=chat_id, text=status_text)
+                        self._last_status_sent_at = now_mono
+                    return
+                s = result.get("signal", {})
+                action = s.get("action", "HOLD")
+                score = float(s.get("score", 0))
+                strategy_score = float(s.get("strategy_score", 0))
+                if action in ("BUY", "SELL") and score >= 0.72 and strategy_score >= 0.65:
+                    cooldown_key = "last_alert"
+                    now = int(time.time() // 60)
+                    last = self.repository.get_runtime_flag(cooldown_key)
+                    key = f"{result.get('symbol')}_{action}_{now // 30}"
+                    if last != key:
+                        self.repository.set_runtime_flag(cooldown_key, key)
+                        msg = format_prediction(result)
+                        await context.bot.send_message(chat_id=chat_id, text=msg)
+                        signal_sent = True
+                interval_sec = self.settings.telegram_status_interval_seconds
+                now_mono = time.monotonic()
+                send_status = interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec
+                if send_status:
+                    status_text = _format_status(
+                        result, symbol, self.settings.loop_seconds, signal_sent, train_msg
+                    )
+                    await context.bot.send_message(chat_id=chat_id, text=status_text)
+                    self._last_status_sent_at = now_mono
         except Exception:
             if chat_id:
                 await context.bot.send_message(chat_id=chat_id, text="Ciclo fallo (revisar conexion o par).")
@@ -210,6 +296,7 @@ class TelegramController:
                 self.repository,
                 self.news_fetcher,
                 self.predictor,
+                self.outcome_feedback,
             )
             msg = format_prediction(result)
             await update.message.reply_text(msg)

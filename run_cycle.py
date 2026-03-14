@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import time
 from dataclasses import asdict
 
+from ai.outcome_feedback import OutcomeFeedback
 from ai.predictor import MLPredictor, build_features_from_ohlcv
 from config.settings import AppSettings
 from data.news_fetcher import CryptoPanicNewsFetcher
@@ -11,6 +13,8 @@ from strategy.risk import build_risk_plan
 from strategy.strategy import evaluate_signal
 from trading.exchange_api import ExchangeAdapter
 from trading.order_manager import PaperOrderManager
+
+MAX_CANDLES_PER_REQUEST = 1000
 
 
 def _current_symbol(repository: TradeRepository, settings: AppSettings) -> str:
@@ -43,14 +47,36 @@ def data_collect_and_train(
     exchange: ExchangeAdapter,
     repository: TradeRepository,
     predictor: MLPredictor | None,
+    outcome_feedback: OutcomeFeedback | None = None,
 ) -> str | None:
     watchlist = get_watchlist(repository, settings)
-    for symbol in watchlist:
+    limit = max(settings.candle_limit, MAX_CANDLES_PER_REQUEST)
+    target_stored = 2000
+    for i, symbol in enumerate(watchlist):
+        if i > 0:
+            time.sleep(settings.api_request_delay_seconds)
         try:
-            candles = exchange.get_recent_candles(symbol, settings.interval, settings.candle_limit)
+            candles = exchange.get_recent_candles(symbol, settings.interval, limit)
             if candles:
                 raw = [(c.timestamp, c.open, c.high, c.low, c.close, c.volume) for c in candles]
                 repository.upsert_candles(symbol, settings.interval, raw)
+            stored = repository.get_candles(symbol, settings.interval, limit=3000)
+            batches_left = max(0, settings.max_fetch_batches_per_cycle - 1)
+            while len(stored) < target_stored and batches_left > 0 and len(stored) > 0:
+                time.sleep(settings.api_request_delay_seconds)
+                oldest_ts = stored[0][0]
+                oldest_ts_ms = int(oldest_ts.timestamp() * 1000)
+                older = exchange.fetch_candles_before(
+                    symbol, settings.interval, oldest_ts_ms - 1, MAX_CANDLES_PER_REQUEST
+                )
+                if not older:
+                    break
+                raw_older = [(c.timestamp, c.open, c.high, c.low, c.close, c.volume) for c in older]
+                repository.upsert_candles(symbol, settings.interval, raw_older)
+                stored = repository.get_candles(symbol, settings.interval, limit=3000)
+                batches_left -= 1
+                if len(older) < MAX_CANDLES_PER_REQUEST:
+                    break
         except Exception:
             continue
 
@@ -67,10 +93,11 @@ def data_collect_and_train(
             highs = [r[2] for r in stored]
             lows = [r[3] for r in stored]
             volumes = [r[5] for r in stored]
-            if predictor.fit(closes, volumes, highs, lows):
+            if predictor.fit(closes, volumes, highs, lows, outcome_feedback=outcome_feedback):
                 repository.set_runtime_flag("last_ml_train_count", str(n_stored))
                 repository.set_runtime_flag("last_ml_train_symbol", symbol)
-                message = f"ML reentrenado: {symbol} | {n_stored} velas en DB | modelo actualizado."
+                predictor.save_state(repository, symbol, settings.interval)
+                message = f"ML reentrenado: {symbol} | {n_stored} velas en DB | modelo guardado en BD."
     return message
 
 
@@ -82,7 +109,7 @@ def backfill_candles(
     total_wanted: int = 3000,
 ) -> int:
     interval = settings.interval
-    limit_per_batch = min(1000, settings.candle_limit)
+    limit_per_batch = MAX_CANDLES_PER_REQUEST
     candles = exchange.get_recent_candles(symbol, interval, limit_per_batch)
     if not candles:
         return 0
@@ -100,6 +127,7 @@ def backfill_candles(
         oldest_ts_ms = int(older[0].timestamp.timestamp() * 1000)
         if len(older) < limit_per_batch:
             break
+        time.sleep(settings.backfill_batch_delay_seconds)
     return total
 
 
@@ -109,9 +137,11 @@ def run_paper_cycle(
     repository: TradeRepository,
     news_fetcher: CryptoPanicNewsFetcher | RssNewsFetcher | None,
     predictor: MLPredictor | None,
+    outcome_feedback: OutcomeFeedback | None = None,
 ) -> dict:
     symbol = _current_symbol(repository, settings)
-    candles = exchange.get_recent_candles(symbol, settings.interval, settings.candle_limit)
+    limit = max(settings.candle_limit, MAX_CANDLES_PER_REQUEST)
+    candles = exchange.get_recent_candles(symbol, settings.interval, limit)
     if not candles:
         return {"ok": False, "reason": "no_candles", "symbol": symbol}
 
@@ -126,6 +156,7 @@ def run_paper_cycle(
         except Exception:
             pass
 
+    feats = None
     ml_prob_up = None
     if predictor is not None:
         stored = repository.get_candles(symbol, settings.interval, limit=2000)
@@ -141,8 +172,23 @@ def run_paper_cycle(
                 feats = build_features_from_ohlcv(closes, highs, lows, volumes, vol_avg)
                 if feats is not None:
                     ml_prob_up = predictor.predict_probability_up(feats)
+                    if outcome_feedback is not None:
+                        ml_prob_up = outcome_feedback.dampen_probability_up(ml_prob_up or 0.5, feats.to_vector())
 
     signal = evaluate_signal(candles, sentiment_score=sentiment_score, ml_prob_up=ml_prob_up)
+
+    event = repository.save_signal_event(
+        symbol=symbol,
+        action=signal.action,
+        score=signal.score,
+        reason="; ".join(signal.reasons),
+        market_price=candles[-1].close,
+        source="composite",
+        sentiment_score=sentiment_score,
+        ml_prob_up=ml_prob_up,
+        indicators=signal.indicators if signal.indicators else None,
+        entry_features_json=feats.to_vector() if feats else None,
+    )
 
     manager = PaperOrderManager(
         repository=repository,
@@ -151,23 +197,25 @@ def run_paper_cycle(
         max_position_pct=settings.max_position_pct,
         stop_loss_pct=settings.stop_loss_pct,
         take_profit_pct=settings.take_profit_pct,
+        max_open_trades=settings.max_open_trades,
+        max_daily_loss_pct=settings.max_daily_loss_pct,
+        cooldown_after_loss_minutes=settings.cooldown_after_loss_minutes,
     )
     result = manager.process_signal(
         symbol=symbol,
         signal=signal,
         market_price=candles[-1].close,
         occurred_at=candles[-1].timestamp,
+        signal_event_id=event.id,
     )
 
-    repository.save_signal_event(
-        symbol=symbol,
-        action=signal.action,
-        score=signal.score,
-        reason="; ".join(signal.reasons),
-        market_price=candles[-1].close,
-        source="composite",
-        sentiment_score=sentiment_score,
-    )
+    if result.closed_trade is not None:
+        t = result.closed_trade
+        if t.entry_signal_id is not None and outcome_feedback is not None:
+            outcome_feedback.record_outcome(t.entry_signal_id)
+        pnl = ((t.exit_price or 0) - t.entry_price) * t.quantity
+        if pnl < 0 and t.closed_at is not None:
+            repository.set_runtime_flag(f"last_loss_at_{symbol}", str(t.closed_at.timestamp()))
 
     entry_price = candles[-1].close
     capital = manager.current_capital()
@@ -180,11 +228,12 @@ def run_paper_cycle(
         max_position_pct=settings.max_position_pct,
     )
     stored_count = len(repository.get_candles(symbol, settings.interval, limit=1000))
+    execution_dict = {"action": result.action, "message": result.message}
     return {
         "ok": True,
         "symbol": symbol,
         "signal": asdict(signal),
-        "execution": asdict(result),
+        "execution": execution_dict,
         "candles_stored": stored_count,
         "predictor_fitted": predictor.is_fitted if predictor else False,
         "sentiment_score": sentiment_score,

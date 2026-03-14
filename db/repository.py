@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, delete, func, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from db.models import Base, OhlcvCandle, PaperTrade, RuntimeState, SignalEvent
+from db.models import Base, MlModelState, OhlcvCandle, PaperTrade, RuntimeState, SignalEvent
+
+_ADDED_COLUMNS = (
+    ("paper_trades", "entry_signal_id", "INTEGER", "INTEGER"),
+    ("signal_events", "entry_features_json", "TEXT", "TEXT"),
+    ("signal_events", "realized_pnl", "REAL", "REAL"),
+    ("signal_events", "outcome_win", "INTEGER", "INTEGER"),
+    ("signal_events", "outcome_closed_at", "DATETIME", "TIMESTAMP WITH TIME ZONE"),
+    ("signal_events", "ml_prob_up", "REAL", "REAL"),
+    ("signal_events", "indicators_json", "TEXT", "TEXT"),
+)
 
 
 @dataclass(slots=True)
@@ -24,6 +35,70 @@ class TradeRepository:
 
     def create_tables(self) -> None:
         Base.metadata.create_all(self.engine)
+        self._add_missing_columns()
+
+    def _add_missing_columns(self) -> None:
+        insp = inspect(self.engine)
+        dialect = self.engine.dialect.name
+        for item in _ADDED_COLUMNS:
+            table, column = item[0], item[1]
+            col_type = item[3] if dialect == "postgresql" else item[2]
+            try:
+                existing = [c["name"] for c in insp.get_columns(table)]
+            except Exception:
+                continue
+            if column in existing:
+                continue
+            if dialect == "postgresql":
+                sql = text(f'ALTER TABLE {table} ADD COLUMN "{column}" {col_type}')
+            else:
+                sql = text(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+            with self.engine.connect() as conn:
+                conn.execute(sql)
+                conn.commit()
+            insp = inspect(self.engine)
+
+    def save_ml_state(
+        self,
+        symbol: str,
+        interval: str,
+        model_blob: bytes,
+        scaler_blob: bytes,
+    ) -> None:
+        with self.session_factory() as session:
+            session.execute(delete(MlModelState))
+            session.add(
+                MlModelState(
+                    symbol=symbol,
+                    interval=interval,
+                    model_blob=model_blob,
+                    scaler_blob=scaler_blob,
+                    trained_at=datetime.now(UTC),
+                )
+            )
+            session.commit()
+
+    def load_ml_state(self) -> tuple[str, str, bytes, bytes] | None:
+        with self.session_factory() as session:
+            row = session.scalar(
+                select(MlModelState).order_by(MlModelState.trained_at.desc()).limit(1)
+            )
+            if row is None:
+                return None
+            return (row.symbol, row.interval, row.model_blob, row.scaler_blob)
+
+    def count_open_trades(self) -> int:
+        with self.session_factory() as session:
+            return session.scalar(select(func.count(PaperTrade.id)).where(PaperTrade.status == "OPEN")) or 0
+
+    def realized_pnl_since(self, since: datetime) -> float:
+        with self.session_factory() as session:
+            rows = list(
+                session.scalars(
+                    select(PaperTrade).where(PaperTrade.status == "CLOSED", PaperTrade.closed_at >= since)
+                )
+            )
+        return sum(((t.exit_price or 0.0) - t.entry_price) * t.quantity for t in rows)
 
     def get_open_trade(self, symbol: str) -> PaperTrade | None:
         with self.session_factory() as session:
@@ -38,6 +113,7 @@ class TradeRepository:
         stop_loss_price: float,
         take_profit_price: float,
         opened_at: datetime | None = None,
+        entry_signal_id: int | None = None,
     ) -> PaperTrade:
         trade = PaperTrade(
             symbol=symbol,
@@ -47,6 +123,7 @@ class TradeRepository:
             stop_loss_price=stop_loss_price,
             take_profit_price=take_profit_price,
             opened_at=opened_at or datetime.now(UTC),
+            entry_signal_id=entry_signal_id,
         )
         with self.session_factory() as session:
             session.add(trade)
@@ -61,14 +138,23 @@ class TradeRepository:
         reason: str,
         closed_at: datetime | None = None,
     ) -> PaperTrade:
+        closed_at = closed_at or datetime.now(UTC)
         with self.session_factory() as session:
             trade = session.get(PaperTrade, trade_id)
             if trade is None:
                 raise ValueError(f"Trade {trade_id} not found")
             trade.status = "CLOSED"
             trade.exit_price = exit_price
-            trade.closed_at = closed_at or datetime.now(UTC)
+            trade.closed_at = closed_at
             trade.close_reason = reason
+            pnl = (exit_price - trade.entry_price) * trade.quantity
+            win = 1 if pnl > 0 else 0
+            if trade.entry_signal_id is not None:
+                sig = session.get(SignalEvent, trade.entry_signal_id)
+                if sig is not None:
+                    sig.realized_pnl = pnl
+                    sig.outcome_win = win
+                    sig.outcome_closed_at = closed_at
             session.commit()
             session.refresh(trade)
             return trade
@@ -99,7 +185,12 @@ class TradeRepository:
         market_price: float,
         source: str = "composite",
         sentiment_score: float | None = None,
+        ml_prob_up: float | None = None,
+        indicators: dict[str, float] | None = None,
+        entry_features_json: list[float] | None = None,
     ) -> SignalEvent:
+        indicators_json = json.dumps(indicators) if indicators else None
+        features_str = json.dumps(entry_features_json) if entry_features_json is not None else None
         event = SignalEvent(
             symbol=symbol,
             action=action,
@@ -108,6 +199,9 @@ class TradeRepository:
             market_price=market_price,
             source=source,
             sentiment_score=sentiment_score,
+            ml_prob_up=ml_prob_up,
+            indicators_json=indicators_json,
+            entry_features_json=features_str,
             created_at=datetime.now(UTC),
         )
         with self.session_factory() as session:
@@ -115,6 +209,30 @@ class TradeRepository:
             session.commit()
             session.refresh(event)
             return event
+
+    def get_signal_event(self, signal_id: int) -> SignalEvent | None:
+        with self.session_factory() as session:
+            return session.get(SignalEvent, signal_id)
+
+    def get_losing_outcome_vectors(self, limit: int = 500) -> list[list[float]]:
+        with self.session_factory() as session:
+            rows = list(
+                session.scalars(
+                    select(SignalEvent).where(
+                        SignalEvent.outcome_win == 0,
+                        SignalEvent.entry_features_json.isnot(None),
+                        SignalEvent.outcome_closed_at.isnot(None),
+                    ).order_by(SignalEvent.outcome_closed_at.desc()).limit(limit)
+                )
+            )
+        out = []
+        for s in rows:
+            if s.entry_features_json:
+                try:
+                    out.append(json.loads(s.entry_features_json))
+                except (json.JSONDecodeError, TypeError):
+                    pass
+        return out
 
     def list_signal_events(self, limit: int = 20) -> list[SignalEvent]:
         with self.session_factory() as session:

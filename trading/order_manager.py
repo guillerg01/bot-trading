@@ -2,16 +2,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from db.repository import TradeRepository
 from strategy.risk import build_risk_plan
 from strategy.strategy import Signal
+
+if TYPE_CHECKING:
+    from db.models import PaperTrade
 
 
 @dataclass(slots=True)
 class ExecutionResult:
     action: str
     message: str
+    closed_trade: "PaperTrade | None" = None
+
+
+def _start_of_today_utc() -> datetime:
+    now = datetime.now(UTC)
+    return now.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=UTC)
 
 
 class PaperOrderManager:
@@ -23,6 +33,9 @@ class PaperOrderManager:
         max_position_pct: float,
         stop_loss_pct: float,
         take_profit_pct: float,
+        max_open_trades: int = 3,
+        max_daily_loss_pct: float = 0.05,
+        cooldown_after_loss_minutes: int = 60,
     ) -> None:
         self.repository = repository
         self.initial_capital = initial_capital
@@ -30,6 +43,9 @@ class PaperOrderManager:
         self.max_position_pct = max_position_pct
         self.stop_loss_pct = stop_loss_pct
         self.take_profit_pct = take_profit_pct
+        self.max_open_trades = max_open_trades
+        self.max_daily_loss_pct = max_daily_loss_pct
+        self.cooldown_after_loss_minutes = cooldown_after_loss_minutes
 
     def process_signal(
         self,
@@ -37,6 +53,7 @@ class PaperOrderManager:
         signal: Signal,
         market_price: float,
         occurred_at: datetime | None = None,
+        signal_event_id: int | None = None,
     ) -> ExecutionResult:
         occurred_at = occurred_at or datetime.now(UTC)
         open_trade = self.repository.get_open_trade(symbol)
@@ -47,12 +64,33 @@ class PaperOrderManager:
                 return risk_close
             if signal.action == "SELL":
                 trade = self.repository.close_trade(open_trade.id, market_price, "signal_sell", occurred_at)
-                pnl = (trade.exit_price - trade.entry_price) * trade.quantity
-                return ExecutionResult("SELL", f"Closed trade #{trade.id} with pnl {pnl:.2f}")
+                pnl = ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
+                return ExecutionResult("SELL", f"Closed trade #{trade.id} with pnl {pnl:.2f}", closed_trade=trade)
             return ExecutionResult("HOLD", "Open trade already active")
 
         if signal.action != "BUY":
             return ExecutionResult("HOLD", "No buy signal and no open trade")
+
+        key = f"last_loss_at_{symbol}"
+        last_loss_ts = self.repository.get_runtime_flag(key).strip()
+        if last_loss_ts:
+            try:
+                ts = float(last_loss_ts)
+                elapsed = (occurred_at.timestamp() - ts) / 60.0
+                if elapsed < self.cooldown_after_loss_minutes:
+                    return ExecutionResult("HOLD", f"Cooldown after loss ({self.cooldown_after_loss_minutes} min)")
+            except ValueError:
+                pass
+
+        if self.repository.count_open_trades() >= self.max_open_trades:
+            return ExecutionResult("HOLD", f"Max open trades ({self.max_open_trades}) reached")
+
+        daily_pnl = self.repository.realized_pnl_since(_start_of_today_utc())
+        capital_start = self.initial_capital
+        if capital_start > 0 and daily_pnl < 0:
+            loss_pct = -daily_pnl / capital_start
+            if loss_pct >= self.max_daily_loss_pct:
+                return ExecutionResult("HOLD", f"Daily loss limit reached ({loss_pct:.1%})")
 
         capital = self.current_capital()
         plan = build_risk_plan(
@@ -73,6 +111,7 @@ class PaperOrderManager:
             stop_loss_price=plan.stop_loss_price,
             take_profit_price=plan.take_profit_price,
             opened_at=occurred_at,
+            entry_signal_id=signal_event_id,
         )
         return ExecutionResult(
             "BUY",
@@ -93,10 +132,10 @@ class PaperOrderManager:
     ) -> ExecutionResult | None:
         if market_price <= stop_loss_price:
             trade = self.repository.close_trade(trade_id, stop_loss_price, "stop_loss", occurred_at)
-            pnl = (trade.exit_price - trade.entry_price) * trade.quantity
-            return ExecutionResult("SELL", f"Stop loss triggered on trade #{trade.id} pnl {pnl:.2f}")
+            pnl = ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
+            return ExecutionResult("SELL", f"Stop loss triggered on trade #{trade.id} pnl {pnl:.2f}", closed_trade=trade)
         if market_price >= take_profit_price:
             trade = self.repository.close_trade(trade_id, take_profit_price, "take_profit", occurred_at)
-            pnl = (trade.exit_price - trade.entry_price) * trade.quantity
-            return ExecutionResult("SELL", f"Take profit triggered on trade #{trade.id} pnl {pnl:.2f}")
+            pnl = ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
+            return ExecutionResult("SELL", f"Take profit triggered on trade #{trade.id} pnl {pnl:.2f}", closed_trade=trade)
         return None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 
 import requests
@@ -58,13 +59,21 @@ def _parse_rss_xml(url: str, timeout: int = 10) -> list[tuple[str, str, datetime
 
 
 class RssNewsFetcher:
-    def __init__(self, feed_urls: list[str] | None = None, timeout: int = 10) -> None:
+    def __init__(
+        self,
+        feed_urls: list[str] | None = None,
+        timeout: int = 10,
+        delay_between_feeds_seconds: float = 1.2,
+    ) -> None:
         self.feed_urls = feed_urls or _DEFAULT_FEEDS
         self.timeout = timeout
+        self.delay_between_feeds = delay_between_feeds_seconds
 
     def fetch_news(self, limit: int = 20) -> list[NewsItem]:
         all_items: list[NewsItem] = []
-        for url in self.feed_urls:
+        for i, url in enumerate(self.feed_urls):
+            if i > 0:
+                time.sleep(self.delay_between_feeds)
             try:
                 for title, link, pub in _parse_rss_xml(url, self.timeout):
                     sentiment = analyze_sentiment(title)

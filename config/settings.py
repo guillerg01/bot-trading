@@ -18,6 +18,15 @@ class AppSettings:
     max_position_pct: float
     stop_loss_pct: float
     take_profit_pct: float
+    commission_pct: float
+    slippage_pct: float
+    max_open_trades: int
+    max_daily_loss_pct: float
+    cooldown_after_loss_minutes: int
+    api_request_delay_seconds: float
+    backfill_batch_delay_seconds: float
+    max_fetch_batches_per_cycle: int
+    news_fetch_delay_seconds: float
     database_url: str
     market_provider: str
     coinex_base_url: str
@@ -28,6 +37,7 @@ class AppSettings:
     sentiment_enabled: bool
     telegram_bot_token: str | None
     telegram_allowed_chat_id: int | None
+    telegram_status_interval_seconds: int
 
 
 def load_settings() -> AppSettings:
@@ -44,6 +54,15 @@ def load_settings() -> AppSettings:
         max_position_pct=float(os.getenv("MAX_POSITION_PCT", "0.20")),
         stop_loss_pct=float(os.getenv("STOP_LOSS_PCT", "0.01")),
         take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.03")),
+        commission_pct=float(os.getenv("COMMISSION_PCT", "0.001")),
+        slippage_pct=float(os.getenv("SLIPPAGE_PCT", "0.0005")),
+        max_open_trades=int(os.getenv("MAX_OPEN_TRADES", "3")),
+        max_daily_loss_pct=float(os.getenv("MAX_DAILY_LOSS_PCT", "0.05")),
+        cooldown_after_loss_minutes=int(os.getenv("COOLDOWN_AFTER_LOSS_MINUTES", "60")),
+        api_request_delay_seconds=float(os.getenv("API_REQUEST_DELAY_SECONDS", "0.4")),
+        backfill_batch_delay_seconds=float(os.getenv("BACKFILL_BATCH_DELAY_SECONDS", "1.0")),
+        max_fetch_batches_per_cycle=int(os.getenv("MAX_FETCH_BATCHES_PER_CYCLE", "3")),
+        news_fetch_delay_seconds=float(os.getenv("NEWS_FETCH_DELAY_SECONDS", "1.2")),
         database_url=os.getenv(
             "DATABASE_URL",
             "postgresql+psycopg://bot_user:bot_pass@localhost:5432/bot_trading",
@@ -57,4 +76,5 @@ def load_settings() -> AppSettings:
         sentiment_enabled=os.getenv("SENTIMENT_ENABLED", "true").lower() in {"1", "true", "yes", "on"},
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
         telegram_allowed_chat_id=int(chat_id) if chat_id else None,
+        telegram_status_interval_seconds=int(os.getenv("TELEGRAM_STATUS_INTERVAL_SECONDS", "300")),
     )
