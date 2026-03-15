@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import sqrt
+from typing import TYPE_CHECKING
 
+from ai.predictor import build_features_from_ohlcv
 from data.market_fetcher import Candle
 from strategy.risk import build_risk_plan
 from strategy.strategy import evaluate_signal
+
+if TYPE_CHECKING:
+    from ai.predictor import MLPredictor
 
 
 @dataclass(slots=True)
@@ -50,15 +55,28 @@ class BacktestEngine:
         self.commission_pct = commission_pct
         self.slippage_pct = slippage_pct
 
-    def run(self, candles: list[Candle]) -> BacktestResult:
+    def run(
+        self,
+        candles: list[Candle],
+        execute_next_bar: bool = True,
+        warm_candles: list[Candle] | None = None,
+        predictor: "MLPredictor | None" = None,
+    ) -> BacktestResult:
         capital = self.initial_capital
         equity_curve = [capital]
         trades: list[BacktestTrade] = []
         open_position: dict[str, float] | None = None
+        pending_buy: dict | None = None
+        if warm_candles:
+            full_list = warm_candles + candles
+            start_idx = max(0, 60 - len(warm_candles)) if len(warm_candles) < 60 else 0
+        else:
+            full_list = candles
+            start_idx = 60
 
-        for index in range(60, len(candles)):
-            candle = candles[index]
-            history = candles[: index + 1]
+        for i in range(start_idx, len(candles)):
+            candle = candles[i]
+            history = full_list[: len(warm_candles or []) + i + 1] if warm_candles else candles[: i + 1]
 
             if open_position is not None:
                 stop_loss_hit = candle.low <= open_position["stop_loss_price"]
@@ -80,9 +98,8 @@ class BacktestEngine:
                     )
                     open_position = None
 
-            signal = evaluate_signal(history)
-            if open_position is None and signal.action == "BUY":
-                entry_price_raw = candle.close
+            if pending_buy is not None and open_position is None:
+                entry_price_raw = candle.open if execute_next_bar else candle.close
                 entry_price = entry_price_raw * (1 + self.slippage_pct)
                 plan = build_risk_plan(
                     capital=capital,
@@ -100,6 +117,41 @@ class BacktestEngine:
                     "take_profit_price": plan.take_profit_price,
                     "entry_commission": entry_commission,
                 }
+                pending_buy = None
+
+            ml_prob_up = None
+            if predictor is not None and predictor.is_fitted and len(history) >= 60:
+                closes_h = [c.close for c in history]
+                highs_h = [c.high for c in history]
+                lows_h = [c.low for c in history]
+                volumes_h = [c.volume for c in history]
+                vol_avg = sum(volumes_h[-21:-1]) / 20 if len(volumes_h) >= 21 else (sum(volumes_h) / len(volumes_h) if volumes_h else 1.0)
+                feats = build_features_from_ohlcv(closes_h, highs_h, lows_h, volumes_h, vol_avg)
+                if feats is not None:
+                    ml_prob_up = predictor.predict_probability_up(feats)
+            signal = evaluate_signal(history, ml_prob_up=ml_prob_up)
+            if open_position is None and pending_buy is None and signal.action == "BUY":
+                if execute_next_bar:
+                    pending_buy = {}
+                else:
+                    entry_price_raw = candle.close
+                    entry_price = entry_price_raw * (1 + self.slippage_pct)
+                    plan = build_risk_plan(
+                        capital=capital,
+                        entry_price=entry_price,
+                        risk_per_trade=self.risk_per_trade,
+                        stop_loss_pct=self.stop_loss_pct,
+                        take_profit_pct=self.take_profit_pct,
+                        max_position_pct=self.max_position_pct,
+                    )
+                    entry_commission = plan.quantity * entry_price * self.commission_pct
+                    open_position = {
+                        "entry_price": entry_price,
+                        "quantity": plan.quantity,
+                        "stop_loss_price": plan.stop_loss_price,
+                        "take_profit_price": plan.take_profit_price,
+                        "entry_commission": entry_commission,
+                    }
             elif open_position is not None and signal.action == "SELL":
                 raw_exit = candle.close
                 exit_price = raw_exit * (1 - self.slippage_pct)

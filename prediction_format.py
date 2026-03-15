@@ -48,11 +48,11 @@ def format_prediction(result: dict) -> str:
         )
 
     action_es = "COMPRAR" if action == "BUY" else "VENDER"
-    n_conditions = max(0, min(6, round(strategy_score * 6)))
+    n_conditions = max(0, min(9, round(strategy_score * 9)))
     lines = [
         f"--- SENAL {action_es} ---",
         f"Par: {symbol}",
-        f"Condiciones estrategia: {n_conditions}/6",
+        f"Condiciones estrategia: {n_conditions}/9",
         f"Accion: {action_es} en zona {entry:.2f} (precio actual de referencia)",
         f"Timeframe: {interval}",
         f"Objetivo (take profit): {target:.2f}" if target else "",

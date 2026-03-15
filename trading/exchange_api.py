@@ -8,6 +8,7 @@ from data.rate_limit import RateLimiter
 
 class MarketFetcherProtocol(Protocol):
     def fetch_candles(self, symbol: str, interval: str, limit: int) -> list[Candle]: ...
+    def fetch_candles_before(self, symbol: str, interval: str, end_time_ms: int, limit: int) -> list[Candle]: ...
 
 
 class ExchangeAdapter:

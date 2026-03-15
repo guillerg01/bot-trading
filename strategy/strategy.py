@@ -6,12 +6,14 @@ from data.market_fetcher import Candle
 from strategy.indicators import (
     adx_series,
     average,
+    bollinger_series,
     ema_series,
     is_volume_spike,
     last_defined,
     last_two_defined,
     macd_series,
     rsi_series,
+    stoch_series,
 )
 
 
@@ -54,6 +56,12 @@ def evaluate_signal(
     prev_macd, current_macd = last_two_defined(macd_line)
     prev_signal, current_signal = last_two_defined(signal_line)
     adx = last_defined(adx_series(highs, lows, closes, 14))
+    bb_upper, bb_mid, bb_lower = bollinger_series(closes, 20, 2.0)
+    stoch_k_list, _ = stoch_series(highs, lows, closes, 14, 3)
+    bb_lower_last = last_defined(bb_lower)
+    bb_upper_last = last_defined(bb_upper)
+    stoch_k = last_defined(stoch_k_list)
+    close_last = closes[-1]
 
     if None in {ema20, ema50, rsi14, prev_macd, current_macd, prev_signal, current_signal}:
         return Signal(
@@ -74,9 +82,15 @@ def evaluate_signal(
     bearish_cross = prev_macd >= prev_signal and current_macd < current_signal
     trend_up = ema20 > ema50
     trend_down = ema20 < ema50
-    adx_strong = adx is not None and adx > 22
-    rsi_not_overbought = rsi14 < 65
-    rsi_not_oversold = rsi14 > 35
+    adx_strong = adx is not None and adx > 20
+    rsi_not_overbought = rsi14 < 70
+    rsi_not_oversold = rsi14 > 30
+    price_near_lower_bb = bb_lower_last is not None and close_last <= bb_lower_last * 1.02
+    price_near_upper_bb = bb_upper_last is not None and close_last >= bb_upper_last * 0.98
+    stoch_oversold = stoch_k is not None and stoch_k < 25
+    stoch_overbought = stoch_k is not None and stoch_k > 75
+    price_above_ema20 = close_last > ema20
+    price_below_ema20 = close_last < ema20
 
     buy_checks = {
         "RSI oversold (<40)": rsi14 < 40,
@@ -85,13 +99,20 @@ def evaluate_signal(
         "EMA20 above EMA50": trend_up,
         "Volume spike": volume_spike,
         "ADX trend (>22)": adx_strong,
+        "Bollinger near lower band": price_near_lower_bb,
+        "Stochastic oversold (<25)": stoch_oversold,
+        "Price above EMA20": price_above_ema20,
     }
     sell_checks = {
         "RSI overbought (>60)": rsi14 > 60,
         "RSI not oversold (>35)": rsi_not_oversold,
         "MACD bearish cross": bearish_cross,
         "EMA20 below EMA50": trend_down,
+        "Volume spike": volume_spike,
         "ADX trend (>22)": adx_strong,
+        "Bollinger near upper band": price_near_upper_bb,
+        "Stochastic overbought (>75)": stoch_overbought,
+        "Price below EMA20": price_below_ema20,
     }
 
     strategy_buy = sum(1 for is_true in buy_checks.values() if is_true) / len(buy_checks)
@@ -113,13 +134,17 @@ def evaluate_signal(
     ml_bonus_buy = 0.0
     ml_bonus_sell = 0.0
     if ml_prob_up is not None:
-        if ml_prob_up > 0.62:
-            ml_bonus_buy = 0.05
-        elif ml_prob_up < 0.38:
-            ml_bonus_sell = 0.05
+        if ml_prob_up > 0.58:
+            ml_bonus_buy = 0.08
+        elif ml_prob_up > 0.52:
+            ml_bonus_buy = 0.04
+        elif ml_prob_up < 0.42:
+            ml_bonus_sell = 0.08
+        elif ml_prob_up < 0.48:
+            ml_bonus_sell = 0.04
 
-    buy_score = min(1.0, strategy_buy * 0.89 + sentiment_bonus_buy + ml_bonus_buy)
-    sell_score = min(1.0, strategy_sell * 0.89 + sentiment_bonus_sell + ml_bonus_sell)
+    buy_score = min(1.0, strategy_buy * 0.92 + sentiment_bonus_buy + ml_bonus_buy)
+    sell_score = min(1.0, strategy_sell * 0.92 + sentiment_bonus_sell + ml_bonus_sell)
 
     indicators = {
         "ema20": float(ema20),
@@ -130,9 +155,17 @@ def evaluate_signal(
         "adx": float(adx) if adx is not None else 0.0,
         "volume": float(current_volume),
         "volume_avg20": float(volume_avg),
+        "stoch_k": float(stoch_k) if stoch_k is not None else 0.0,
+        "bb_lower": float(bb_lower_last) if bb_lower_last is not None else 0.0,
+        "bb_upper": float(bb_upper_last) if bb_upper_last is not None else 0.0,
     }
 
-    if buy_score >= 0.8:
+    n_buy = sum(1 for v in buy_checks.values() if v)
+    n_sell = sum(1 for v in sell_checks.values() if v)
+    ml_supports_buy = ml_prob_up is None or ml_prob_up > 0.55
+    ml_supports_sell = ml_prob_up is None or ml_prob_up < 0.45
+
+    if buy_score >= 0.62 or (buy_score >= 0.54 and n_buy >= 5 and ml_supports_buy):
         return Signal(
             action="BUY",
             score=buy_score,
@@ -142,7 +175,7 @@ def evaluate_signal(
             sentiment_score=sentiment_score,
             ml_prob_up=ml_prob_up,
         )
-    if sell_score >= 0.72:
+    if sell_score >= 0.60 or (sell_score >= 0.52 and n_sell >= 5 and ml_supports_sell):
         return Signal(
             action="SELL",
             score=sell_score,

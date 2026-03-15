@@ -38,6 +38,12 @@ class AppSettings:
     telegram_bot_token: str | None
     telegram_allowed_chat_id: int | None
     telegram_status_interval_seconds: int
+    ml_retrain_interval_seconds: int
+    candle_fetch_interval_seconds: int
+    max_candles_backfill: int
+    prediction_only_mode: bool
+    min_alert_score: float
+    min_strategy_score: float
 
 
 def load_settings() -> AppSettings:
@@ -48,17 +54,17 @@ def load_settings() -> AppSettings:
         symbol=os.getenv("BOT_SYMBOL", "BTC-USDT"),
         interval=os.getenv("BOT_INTERVAL", "1hour"),
         candle_limit=int(os.getenv("BOT_CANDLE_LIMIT", "1000")),
-        loop_seconds=int(os.getenv("BOT_LOOP_SECONDS", "5")),
-        initial_capital=float(os.getenv("INITIAL_CAPITAL", "1000")),
-        risk_per_trade=float(os.getenv("RISK_PER_TRADE", "0.02")),
-        max_position_pct=float(os.getenv("MAX_POSITION_PCT", "0.20")),
+        loop_seconds=int(os.getenv("BOT_LOOP_SECONDS", "10")),
+        initial_capital=float(os.getenv("INITIAL_CAPITAL", "100")),
+        risk_per_trade=float(os.getenv("RISK_PER_TRADE", "0.01")),
+        max_position_pct=float(os.getenv("MAX_POSITION_PCT", "0.15")),
         stop_loss_pct=float(os.getenv("STOP_LOSS_PCT", "0.01")),
-        take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.03")),
+        take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.01")),
         commission_pct=float(os.getenv("COMMISSION_PCT", "0.001")),
         slippage_pct=float(os.getenv("SLIPPAGE_PCT", "0.0005")),
-        max_open_trades=int(os.getenv("MAX_OPEN_TRADES", "3")),
-        max_daily_loss_pct=float(os.getenv("MAX_DAILY_LOSS_PCT", "0.05")),
-        cooldown_after_loss_minutes=int(os.getenv("COOLDOWN_AFTER_LOSS_MINUTES", "60")),
+        max_open_trades=int(os.getenv("MAX_OPEN_TRADES", "2")),
+        max_daily_loss_pct=float(os.getenv("MAX_DAILY_LOSS_PCT", "0.03")),
+        cooldown_after_loss_minutes=int(os.getenv("COOLDOWN_AFTER_LOSS_MINUTES", "90")),
         api_request_delay_seconds=float(os.getenv("API_REQUEST_DELAY_SECONDS", "0.4")),
         backfill_batch_delay_seconds=float(os.getenv("BACKFILL_BATCH_DELAY_SECONDS", "1.0")),
         max_fetch_batches_per_cycle=int(os.getenv("MAX_FETCH_BATCHES_PER_CYCLE", "3")),
@@ -77,4 +83,10 @@ def load_settings() -> AppSettings:
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN") or None,
         telegram_allowed_chat_id=int(chat_id) if chat_id else None,
         telegram_status_interval_seconds=int(os.getenv("TELEGRAM_STATUS_INTERVAL_SECONDS", "300")),
+        ml_retrain_interval_seconds=int(os.getenv("ML_RETRAIN_INTERVAL_SECONDS", "60")),
+        candle_fetch_interval_seconds=int(os.getenv("CANDLE_FETCH_INTERVAL_SECONDS", "60")),
+        max_candles_backfill=int(os.getenv("MAX_CANDLES_BACKFILL", "50000")),
+        prediction_only_mode=os.getenv("PREDICTION_ONLY_MODE", "true").lower() in {"1", "true", "yes", "on"},
+        min_alert_score=float(os.getenv("MIN_ALERT_SCORE", "0.58")),
+        min_strategy_score=float(os.getenv("MIN_STRATEGY_SCORE", "0.52")),
     )

@@ -135,6 +135,14 @@ _COINEX_PERIODS = [
     "6hour", "12hour", "1day", "3day", "1week",
 ]
 
+def _coinex_period(interval: str) -> str:
+    if interval in _COINEX_PERIODS:
+        return interval
+    normalized = interval.lower().replace("minutes", "min").replace("minute", "min")
+    if normalized in _COINEX_PERIODS:
+        return normalized
+    return "1min"
+
 
 class CoinExMarketFetcher:
     def __init__(self, base_url: str, timeout: int = 10) -> None:
@@ -143,7 +151,7 @@ class CoinExMarketFetcher:
 
     def fetch_candles(self, symbol: str, interval: str, limit: int = 250) -> list[Candle]:
         market = symbol.replace("-", "")
-        period = interval if interval in _COINEX_PERIODS else "1hour"
+        period = _coinex_period(interval)
         response = requests.get(
             f"{self.base_url}/spot/kline",
             params={"market": market, "period": period, "limit": min(limit, 1000)},
@@ -163,7 +171,7 @@ class CoinExMarketFetcher:
         self, symbol: str, interval: str, end_time_ms: int, limit: int = 1000
     ) -> list[Candle]:
         market = symbol.replace("-", "")
-        period = interval if interval in _COINEX_PERIODS else "1hour"
+        period = _coinex_period(interval)
         response = requests.get(
             f"{self.base_url}/spot/kline",
             params={

@@ -3,6 +3,7 @@ from __future__ import annotations
 import pickle
 from dataclasses import dataclass
 
+from ai.labeling import triple_barrier_labels
 from strategy.indicators import (
     adx_series,
     atr_series,
@@ -92,7 +93,7 @@ def build_features_from_ohlcv(
     dist_high, dist_low = distance_from_high_low(closes, 20)
     ret1 = return_pct(closes, 1)
     ret5 = return_pct(closes, 5)
-    if None in (rsi, ema20, ema50, macd, macd_sig, ema50):
+    if None in (rsi, ema20, ema50, macd, macd_sig):
         return None
     price = closes[-1]
     atr_pct = 100.0 * (atr or 0) / price if price else 0.0
@@ -137,9 +138,21 @@ def build_features_from_closes_volume(
 
 
 class MLPredictor:
-    def __init__(self, horizon: int = 5, min_samples: int = 100) -> None:
+    def __init__(
+        self,
+        horizon: int = 5,
+        min_samples: int = 100,
+        use_triple_barrier: bool = True,
+        tp_atr_mult: float = 2.0,
+        sl_atr_mult: float = 1.5,
+        barrier_max_bars: int = 24,
+    ) -> None:
         self.horizon = horizon
         self.min_samples = min_samples
+        self.use_triple_barrier = use_triple_barrier
+        self.tp_atr_mult = tp_atr_mult
+        self.sl_atr_mult = sl_atr_mult
+        self.barrier_max_bars = barrier_max_bars
         self._model = None
         self._scaler = None
 
@@ -162,49 +175,97 @@ class MLPredictor:
         lows: list[float] | None = None,
         outcome_feedback: "OutcomeFeedback | None" = None,
     ) -> bool:
-        model, scaler = self._get_model_and_scaler()
-        if model is None or scaler is None:
-            return False
-        n = len(closes)
-        if n < self.min_samples + self.horizon or len(volumes) != n:
-            return False
-        if highs is None or lows is None or len(highs) != n or len(lows) != n:
-            highs = [c * 1.001 for c in closes]
-            lows = [c * 0.999 for c in closes]
-        X = []
-        y = []
-        for i in range(60, n - self.horizon):
-            c_slice = closes[: i + 1]
-            h_slice = highs[: i + 1]
-            l_slice = lows[: i + 1]
-            v_slice = volumes[: i + 1]
-            vol_avg = sum(v_slice[-21:-1]) / 20 if len(v_slice) >= 21 else (sum(v_slice) / len(v_slice) if v_slice else 1.0)
-            feats = build_features_from_ohlcv(c_slice, h_slice, l_slice, v_slice, vol_avg)
-            if feats is None:
-                continue
-            future_close = closes[i + self.horizon]
-            current_close = closes[i]
-            label = 1 if future_close > current_close else 0
-            X.append(feats.to_vector())
-            y.append(label)
-        if len(X) < 30:
-            return False
-        feat_len = len(X[0])
-        if outcome_feedback is not None:
-            for vec in outcome_feedback.get_loser_vectors(expected_length=feat_len, max_vectors=150):
+        try:
+            model, scaler = self._get_model_and_scaler()
+            if model is None or scaler is None:
+                print("[ML] fit: no model/scaler (sklearn?)")
+                return False
+            n = len(closes)
+            if len(volumes) != n:
+                print(f"[ML] fit: len(volumes)={len(volumes)} != n={n}")
+                return False
+            if highs is None or lows is None or len(highs) != n or len(lows) != n:
+                highs = [c * 1.001 for c in closes]
+                lows = [c * 0.999 for c in closes]
+            min_required = self.min_samples + max(self.horizon, self.barrier_max_bars) if self.use_triple_barrier else self.min_samples + self.horizon
+            if n < min_required:
+                print(f"[ML] fit: n={n} < min_required={min_required}")
+                return False
+            labels: list[int | None] = []
+            use_tb = False
+            if self.use_triple_barrier:
+                labels = triple_barrier_labels(
+                    closes, highs, lows,
+                    atr_period=14,
+                    tp_atr_mult=self.tp_atr_mult,
+                    sl_atr_mult=self.sl_atr_mult,
+                    max_bars=self.barrier_max_bars,
+                )
+                use_tb = len(labels) > 0
+            print(f"[ML] fit: n={n} use_triple_barrier={use_tb} labels_valid={sum(1 for x in labels if x is not None)}")
+            X = []
+            y = []
+            end_i = (n - 1 - self.barrier_max_bars) if use_tb else (n - self.horizon)
+            for i in range(60, end_i + 1):
+                c_slice = closes[: i + 1]
+                h_slice = highs[: i + 1]
+                l_slice = lows[: i + 1]
+                v_slice = volumes[: i + 1]
+                vol_avg = sum(v_slice[-21:-1]) / 20 if len(v_slice) >= 21 else (sum(v_slice) / len(v_slice) if v_slice else 1.0)
+                feats = build_features_from_ohlcv(c_slice, h_slice, l_slice, v_slice, vol_avg)
+                if feats is None:
+                    continue
+                if use_tb:
+                    if i >= len(labels) or labels[i] is None:
+                        continue
+                    label = labels[i]
+                else:
+                    future_close = closes[i + self.horizon]
+                    current_close = closes[i]
+                    label = 1 if future_close > current_close else 0
+                vec = feats.to_vector()
+                if outcome_feedback is not None:
+                    penalty = outcome_feedback.get_penalty_score(vec)
+                    vec = vec + [penalty]
                 X.append(vec)
-                y.append(0)
-        X_scaled = scaler.fit_transform(X)
-        model.fit(X_scaled, y)
-        self._model = model
-        self._scaler = scaler
-        return True
+                y.append(label)
+            if len(X) < 30:
+                print(f"[ML] fit: pocas muestras X={len(X)} < 30")
+                return False
+            feat_len = len(X[0])
+            if outcome_feedback is not None:
+                base_len = feat_len - 1
+                for vec in outcome_feedback.get_loser_vectors(expected_length=base_len, max_vectors=150):
+                    X.append(vec + [1.0])
+                    y.append(0)
+            X_scaled = scaler.fit_transform(X)
+            model.fit(X_scaled, y)
+            self._model = model
+            self._scaler = scaler
+            self._fit_used_penalty_feature = outcome_feedback is not None
+            print(f"[ML] fit: OK samples={len(X)} features={feat_len}")
+            return True
+        except Exception as e:
+            print(f"[ML] fit ERROR: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
 
-    def predict_probability_up(self, features: PredictorFeatures) -> float | None:
+    def _penalty_in_vector(self) -> bool:
+        return getattr(self, "_fit_used_penalty_feature", False)
+
+    def predict_probability_up(
+        self,
+        features: PredictorFeatures,
+        outcome_feedback: "OutcomeFeedback | None" = None,
+    ) -> float | None:
         if self._model is None or self._scaler is None:
             return None
-        vec = [features.to_vector()]
-        scaled = self._scaler.transform(vec)
+        vec = features.to_vector()
+        if self._penalty_in_vector():
+            penalty = outcome_feedback.get_penalty_score(vec) if outcome_feedback else 0.0
+            vec = vec + [penalty]
+        scaled = self._scaler.transform([vec])
         proba = self._model.predict_proba(scaled)[0]
         classes = list(self._model.classes_)
         if 1 in classes:
@@ -217,23 +278,45 @@ class MLPredictor:
 
     def save_state(self, repository: "TradeRepository", symbol: str, interval: str = "1hour") -> bool:
         if self._model is None or self._scaler is None:
+            print("[ML] save_state: no model/scaler")
             return False
         try:
-            model_blob = pickle.dumps(self._model)
+            payload = {
+                "model": self._model,
+                "scaler": self._scaler,
+                "use_penalty_feature": getattr(self, "_fit_used_penalty_feature", False),
+            }
+            model_blob = pickle.dumps(payload)
             scaler_blob = pickle.dumps(self._scaler)
             repository.save_ml_state(symbol=symbol, interval=interval, model_blob=model_blob, scaler_blob=scaler_blob)
+            print(f"[ML] save_state: OK symbol={symbol} interval={interval} model_blob={len(model_blob)}B scaler_blob={len(scaler_blob)}B")
             return True
-        except Exception:
+        except Exception as e:
+            print(f"[ML] save_state ERROR: {e}")
+            import traceback
+            traceback.print_exc()
             return False
 
     def load_state(self, repository: "TradeRepository") -> bool:
         try:
             row = repository.load_ml_state()
             if row is None:
+                print("[ML] load_state: no row in DB")
                 return False
             _symbol, _interval, model_blob, scaler_blob = row
-            self._model = pickle.loads(model_blob)
-            self._scaler = pickle.loads(scaler_blob)
+            data = pickle.loads(model_blob)
+            if isinstance(data, dict) and "model" in data:
+                self._model = data["model"]
+                self._scaler = data["scaler"]
+                self._fit_used_penalty_feature = data.get("use_penalty_feature", False)
+            else:
+                self._model = data
+                self._scaler = pickle.loads(scaler_blob)
+                self._fit_used_penalty_feature = False
+            print(f"[ML] load_state: OK symbol={_symbol} interval={_interval} model_blob={len(model_blob)}B")
             return True
-        except Exception:
+        except Exception as e:
+            print(f"[ML] load_state ERROR: {e}")
+            import traceback
+            traceback.print_exc()
             return False

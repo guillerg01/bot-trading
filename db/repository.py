@@ -215,6 +215,10 @@ class TradeRepository:
             return session.get(SignalEvent, signal_id)
 
     def get_losing_outcome_vectors(self, limit: int = 500) -> list[list[float]]:
+        vecs, _ = self.get_losing_outcome_vectors_with_ts(limit=limit)
+        return vecs
+
+    def get_losing_outcome_vectors_with_ts(self, limit: int = 500) -> tuple[list[list[float]], list[float]]:
         with self.session_factory() as session:
             rows = list(
                 session.scalars(
@@ -225,14 +229,17 @@ class TradeRepository:
                     ).order_by(SignalEvent.outcome_closed_at.desc()).limit(limit)
                 )
             )
-        out = []
+        out: list[list[float]] = []
+        timestamps: list[float] = []
         for s in rows:
             if s.entry_features_json:
                 try:
                     out.append(json.loads(s.entry_features_json))
+                    ts = s.outcome_closed_at.timestamp() if s.outcome_closed_at else 0.0
+                    timestamps.append(ts)
                 except (json.JSONDecodeError, TypeError):
                     pass
-        return out
+        return out, timestamps
 
     def list_signal_events(self, limit: int = 20) -> list[SignalEvent]:
         with self.session_factory() as session:
@@ -287,13 +294,22 @@ class TradeRepository:
                     )
             session.commit()
 
+    def count_candles(self, symbol: str, interval: str) -> int:
+        with self.session_factory() as session:
+            return session.scalar(
+                select(func.count(OhlcvCandle.id)).where(
+                    OhlcvCandle.symbol == symbol,
+                    OhlcvCandle.interval == interval,
+                )
+            ) or 0
+
     def get_candles(self, symbol: str, interval: str, limit: int = 500) -> list[tuple[datetime, float, float, float, float, float]]:
         with self.session_factory() as session:
             query = (
                 select(OhlcvCandle)
                 .where(OhlcvCandle.symbol == symbol, OhlcvCandle.interval == interval)
-                .order_by(OhlcvCandle.timestamp.asc())
+                .order_by(OhlcvCandle.timestamp.desc())
                 .limit(limit)
             )
             rows = list(session.scalars(query))
-        return [(r.timestamp, r.open, r.high, r.low, r.close, r.volume) for r in rows]
+        return [(r.timestamp, r.open, r.high, r.low, r.close, r.volume) for r in reversed(rows)]

@@ -17,10 +17,7 @@ _DEFAULT_FEEDS = [
 def _parse_rss_xml(url: str, timeout: int = 10) -> list[tuple[str, str, datetime]]:
     resp = requests.get(url, timeout=timeout, headers={"User-Agent": "TradingBot/1.0"})
     resp.raise_for_status()
-    try:
-        import xml.etree.ElementTree as ET
-    except ImportError:
-        return []
+    import xml.etree.ElementTree as ET
     root = ET.fromstring(resp.content)
     items = []
     for item in root.iterfind(".//item"):

@@ -5,7 +5,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from db.repository import TradeRepository
-from strategy.risk import build_risk_plan
+from strategy.risk import (
+    build_risk_plan,
+    build_risk_plan_atr,
+    interval_minutes,
+    scale_risk_pct_for_interval,
+)
 from strategy.strategy import Signal
 
 if TYPE_CHECKING:
@@ -36,6 +41,7 @@ class PaperOrderManager:
         max_open_trades: int = 3,
         max_daily_loss_pct: float = 0.05,
         cooldown_after_loss_minutes: int = 60,
+        interval: str = "1hour",
     ) -> None:
         self.repository = repository
         self.initial_capital = initial_capital
@@ -46,6 +52,7 @@ class PaperOrderManager:
         self.max_open_trades = max_open_trades
         self.max_daily_loss_pct = max_daily_loss_pct
         self.cooldown_after_loss_minutes = cooldown_after_loss_minutes
+        self.interval = interval or "1hour"
 
     def process_signal(
         self,
@@ -54,6 +61,7 @@ class PaperOrderManager:
         market_price: float,
         occurred_at: datetime | None = None,
         signal_event_id: int | None = None,
+        atr: float | None = None,
     ) -> ExecutionResult:
         occurred_at = occurred_at or datetime.now(UTC)
         open_trade = self.repository.get_open_trade(symbol)
@@ -93,14 +101,34 @@ class PaperOrderManager:
                 return ExecutionResult("HOLD", f"Daily loss limit reached ({loss_pct:.1%})")
 
         capital = self.current_capital()
-        plan = build_risk_plan(
-            capital=capital,
-            entry_price=market_price,
-            risk_per_trade=self.risk_per_trade,
-            stop_loss_pct=self.stop_loss_pct,
-            take_profit_pct=self.take_profit_pct,
-            max_position_pct=self.max_position_pct,
-        )
+        mins = interval_minutes(self.interval)
+        scale = (mins / 60.0) ** 0.5
+        if atr is not None and atr > 0:
+            plan = build_risk_plan_atr(
+                capital=capital,
+                entry_price=market_price,
+                atr=atr,
+                risk_per_trade=self.risk_per_trade,
+                stop_atr_mult=1.5 * scale,
+                take_profit_atr_mult=2.0 * scale,
+                max_position_pct=self.max_position_pct,
+                action="BUY",
+            )
+        else:
+            sl_pct, tp_pct = scale_risk_pct_for_interval(
+                self.stop_loss_pct,
+                self.take_profit_pct,
+                self.interval,
+            )
+            plan = build_risk_plan(
+                capital=capital,
+                entry_price=market_price,
+                risk_per_trade=self.risk_per_trade,
+                stop_loss_pct=sl_pct,
+                take_profit_pct=tp_pct,
+                max_position_pct=self.max_position_pct,
+                action="BUY",
+            )
         if plan.quantity <= 0:
             return ExecutionResult("HOLD", "Risk plan returned zero quantity")
 

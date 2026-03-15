@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from telegram import Update
@@ -46,15 +48,15 @@ def _format_status(
     ml_ok = result.get("predictor_fitted", False)
     exec_action = (result.get("execution") or {}).get("action", "")
     strategy_score = float(s.get("strategy_score", 0))
-    n_cond = max(0, min(6, round(strategy_score * 6)))
+    n_cond = max(0, min(9, round(strategy_score * 9)))
     if signal_sent:
         lines.append(f"Estado: Senal {action} enviada al grupo")
     elif action != "HOLD":
         lines.append(
-            f"Estado: Senal {action} detectada (no enviada: condiciones estrategia {n_cond}/6)"
+            f"Estado: Senal {action} detectada (no enviada: condiciones estrategia {n_cond}/9)"
         )
     else:
-        lines.append("Estado: Esperando senal (buscando estrategia: RSI, MACD, EMA, ADX)")
+        lines.append("Estado: Esperando senal (buscando estrategia: RSI, MACD, EMA, ADX, Bollinger, Estocastico)")
     lines.append(f"Par: {symbol}")
     lines.append(f"Velas en DB: {candles_stored}")
     lines.append(f"ML: {'entrenado' if ml_ok else 'sin entrenar'}")
@@ -94,6 +96,9 @@ class TelegramController:
         self.outcome_feedback = outcome_feedback
         self.status = BotStatus(running=True)
         self._last_status_sent_at: float = 0.0
+        self._last_candle_fetch_at: float = 0.0
+        self._cycle_in_progress: bool = False
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot_worker")
 
     def build_application(self) -> Application:
         application = ApplicationBuilder().token(self.token).build()
@@ -118,91 +123,157 @@ class TelegramController:
             first=5,
             data={"chat_id": self.allowed_chat_id},
         )
+        if self.allowed_chat_id is not None:
+            application.job_queue.run_once(
+                self._send_startup_message,
+                when=3,
+                data={"chat_id": self.allowed_chat_id},
+            )
         return application
 
     def _current_pair(self) -> str:
         s = self.repository.get_runtime_flag("symbol").strip()
         return s if s else self.settings.symbol
 
-    async def _main_loop_job(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def _send_startup_message(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = context.job.data.get("chat_id") if context.job and context.job.data else None
-        train_msg = None
-        result = None
-        signal_sent = False
-        try:
-            train_msg = data_collect_and_train(
-                self.settings,
-                self.exchange,
-                self.repository,
-                self.predictor,
-                self.outcome_feedback,
-            )
-            if chat_id and train_msg:
-                await context.bot.send_message(chat_id=chat_id, text=train_msg)
+        if not chat_id:
+            return
+        pair = self._current_pair()
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"Bot iniciado. Par: {pair} | Intervalo: {self.settings.interval}. Ciclo cada {self.settings.loop_seconds}s; estado cada {self.settings.telegram_status_interval_seconds}s.",
+        )
 
-            if not self.status.running:
-                if chat_id:
-                    interval_sec = self.settings.telegram_status_interval_seconds
-                    now_mono = time.monotonic()
-                    if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
-                        paused = (
-                            "--- Estado del bot ---\n"
-                            "Estado: En pausa (stopbot)\n"
-                            f"Par: {self._current_pair()}\n"
-                            f"Proximo ciclo en {self.settings.loop_seconds}s\n"
-                            "Use /startbot para reanudar.\n"
-                            "----------------------"
-                        )
-                        await context.bot.send_message(chat_id=chat_id, text=paused)
-                        self._last_status_sent_at = now_mono
-                return
-            result = run_paper_cycle(
-                self.settings,
-                self.exchange,
-                self.repository,
-                self.news_fetcher,
-                self.predictor,
-                self.outcome_feedback,
-            )
+    def _blocking_cycle(self) -> dict:
+        now_ts = time.time()
+        fetch_interval = self.settings.candle_fetch_interval_seconds
+        do_fetch = (now_ts - self._last_candle_fetch_at) >= fetch_interval
+        print(f"[CICLO] inicio do_fetch={do_fetch} running={self.status.running}")
+        train_msg = None
+        if do_fetch:
+            self._last_candle_fetch_at = now_ts
+            try:
+                train_msg = data_collect_and_train(
+                    self.settings,
+                    self.exchange,
+                    self.repository,
+                    self.predictor,
+                    self.outcome_feedback,
+                )
+            except Exception as e:
+                print(f"[CICLO] data_collect_and_train ERROR: {e}")
+                import traceback
+                traceback.print_exc()
+                raise
+        result = None
+        if self.status.running:
+            try:
+                result = run_paper_cycle(
+                    self.settings,
+                    self.exchange,
+                    self.repository,
+                    self.news_fetcher,
+                    self.predictor,
+                    self.outcome_feedback,
+                    skip_fetch=True,
+                )
+            except Exception as e:
+                print(f"[CICLO] run_paper_cycle ERROR: {e}")
+                import traceback
+                traceback.print_exc()
+                raise
+        ok = result.get("ok") if result else False
+        candles = result.get("candles_stored", 0) if result else 0
+        action = result.get("signal", {}).get("action", "?") if result else "?"
+        print(f"[CICLO] fin ok={ok} candles_stored={candles} signal={action}")
+        return {"train_msg": train_msg, "result": result, "running": self.status.running}
+
+    async def _main_loop_job(self, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if self._cycle_in_progress:
+            print("[BOT] ciclo omitido (anterior aun en curso)")
+            return
+        self._cycle_in_progress = True
+        chat_id = context.job.data.get("chat_id") if context.job and context.job.data else None
+        try:
+            loop = asyncio.get_event_loop()
+            payload = await loop.run_in_executor(self._executor, self._blocking_cycle)
+        except Exception as e:
+            self._cycle_in_progress = False
+            print(f"[BOT] _main_loop_job ERROR: {e}")
+            import traceback
+            traceback.print_exc()
             if chat_id:
-                symbol = result.get("symbol", self._current_pair()) if result else self._current_pair()
-                if not result.get("ok"):
-                    interval_sec = self.settings.telegram_status_interval_seconds
-                    now_mono = time.monotonic()
-                    if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
-                        status_text = _format_status(
-                            result, symbol, self.settings.loop_seconds, False, train_msg
-                        )
-                        await context.bot.send_message(chat_id=chat_id, text=status_text)
-                        self._last_status_sent_at = now_mono
-                    return
-                s = result.get("signal", {})
-                action = s.get("action", "HOLD")
-                score = float(s.get("score", 0))
-                strategy_score = float(s.get("strategy_score", 0))
-                if action in ("BUY", "SELL") and score >= 0.72 and strategy_score >= 0.65:
-                    cooldown_key = "last_alert"
-                    now = int(time.time() // 60)
-                    last = self.repository.get_runtime_flag(cooldown_key)
-                    key = f"{result.get('symbol')}_{action}_{now // 30}"
-                    if last != key:
-                        self.repository.set_runtime_flag(cooldown_key, key)
-                        msg = format_prediction(result)
-                        await context.bot.send_message(chat_id=chat_id, text=msg)
-                        signal_sent = True
+                err = str(e)
+                if self.settings.database_url and self.settings.database_url in err:
+                    err = err.replace(self.settings.database_url, "<DB>")
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"Ciclo fallo: {err[:250]}" if err else "Ciclo fallo.",
+                )
+            return
+        self._cycle_in_progress = False
+
+        train_msg = payload.get("train_msg")
+        result = payload.get("result")
+        running = payload.get("running", True)
+
+        if chat_id and train_msg:
+            await context.bot.send_message(chat_id=chat_id, text=train_msg)
+
+        if not running:
+            if chat_id:
                 interval_sec = self.settings.telegram_status_interval_seconds
                 now_mono = time.monotonic()
-                send_status = interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec
-                if send_status:
-                    status_text = _format_status(
-                        result, symbol, self.settings.loop_seconds, signal_sent, train_msg
+                if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
+                    paused = (
+                        "--- Estado del bot ---\n"
+                        "Estado: En pausa (stopbot)\n"
+                        f"Par: {self._current_pair()}\n"
+                        f"Proximo ciclo en {self.settings.loop_seconds}s\n"
+                        "Use /startbot para reanudar.\n"
+                        "----------------------"
                     )
-                    await context.bot.send_message(chat_id=chat_id, text=status_text)
+                    await context.bot.send_message(chat_id=chat_id, text=paused)
                     self._last_status_sent_at = now_mono
-        except Exception:
-            if chat_id:
-                await context.bot.send_message(chat_id=chat_id, text="Ciclo fallo (revisar conexion o par).")
-            raise
+            return
+
+        if result is None or not chat_id:
+            return
+
+        symbol = result.get("symbol", self._current_pair())
+        signal_sent = False
+
+        if not result.get("ok"):
+            interval_sec = self.settings.telegram_status_interval_seconds
+            now_mono = time.monotonic()
+            if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
+                status_text = _format_status(result, symbol, self.settings.loop_seconds, False, train_msg)
+                await context.bot.send_message(chat_id=chat_id, text=status_text)
+                self._last_status_sent_at = now_mono
+            return
+
+        s = result.get("signal", {})
+        action = s.get("action", "HOLD")
+        score = float(s.get("score", 0))
+        strategy_score = float(s.get("strategy_score", 0))
+        if action in ("BUY", "SELL") and score >= self.settings.min_alert_score and strategy_score >= self.settings.min_strategy_score:
+            cooldown_key = "last_alert"
+            now_min = int(time.time() // 60)
+            last = self.repository.get_runtime_flag(cooldown_key)
+            key = f"{symbol}_{action}_{now_min // 30}"
+            if last != key:
+                self.repository.set_runtime_flag(cooldown_key, key)
+                msg = format_prediction(result)
+                await context.bot.send_message(chat_id=chat_id, text=msg)
+                signal_sent = True
+
+        interval_sec = self.settings.telegram_status_interval_seconds
+        now_mono = time.monotonic()
+        if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
+            status_text = _format_status(result, symbol, self.settings.loop_seconds, signal_sent, train_msg)
+            await context.bot.send_message(chat_id=chat_id, text=status_text)
+            self._last_status_sent_at = now_mono
 
     async def pair_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._authorized(update):

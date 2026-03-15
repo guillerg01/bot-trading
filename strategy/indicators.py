@@ -191,9 +191,9 @@ def roc_series(values: list[float], period: int = 10) -> list[float | None]:
 def adx_series(
     highs: list[float], lows: list[float], closes: list[float], period: int = 14
 ) -> list[float | None]:
-    n = len(closes)
+    n = min(len(highs), len(lows), len(closes))
     if n < period + 1:
-        return [None] * n
+        return [None] * max(len(closes), 1)
     plus_dm = [0.0] * n
     minus_dm = [0.0] * n
     for i in range(1, n):
