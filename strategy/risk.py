@@ -144,3 +144,35 @@ def build_risk_plan_atr(
         stop_loss_price=stop_loss_price,
         take_profit_price=take_profit_price,
     )
+
+
+def calculate_trailing_stop(
+    current_price: float,
+    highest_price_since_entry: float,
+    lowest_price_since_entry: float,
+    current_stop_loss: float,
+    atr: float,
+    action: str = "BUY",
+    atr_mult: float = 1.5,
+) -> float:
+    """
+    Calculates the dynamic trailing stop loss based on ATR.
+    For BUY: trailing stop moves UP as highest_price_since_entry increases.
+    For SELL: trailing stop moves DOWN as lowest_price_since_entry decreases.
+    """
+    if atr <= 0:
+        return current_stop_loss
+
+    is_sell = action.upper() == "SELL"
+    if is_sell:
+        # For SELL, the stop loss can only DECREASE
+        new_sl = lowest_price_since_entry + (atr * atr_mult)
+        if new_sl < current_stop_loss:
+            return new_sl
+    else:
+        # For BUY, the stop loss can only INCREASE
+        new_sl = highest_price_since_entry - (atr * atr_mult)
+        if new_sl > current_stop_loss:
+            return new_sl
+            
+    return current_stop_loss

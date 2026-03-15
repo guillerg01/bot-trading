@@ -42,6 +42,8 @@ class PaperOrderManager:
         max_daily_loss_pct: float = 0.05,
         cooldown_after_loss_minutes: int = 60,
         interval: str = "1hour",
+        commission_pct: float = 0.0,
+        slippage_pct: float = 0.0,
     ) -> None:
         self.repository = repository
         self.initial_capital = initial_capital
@@ -53,6 +55,8 @@ class PaperOrderManager:
         self.max_daily_loss_pct = max_daily_loss_pct
         self.cooldown_after_loss_minutes = cooldown_after_loss_minutes
         self.interval = interval or "1hour"
+        self.commission_pct = commission_pct
+        self.slippage_pct = slippage_pct
 
     def process_signal(
         self,
@@ -67,12 +71,15 @@ class PaperOrderManager:
         open_trade = self.repository.get_open_trade(symbol)
 
         if open_trade is not None:
-            risk_close = self._maybe_close_from_risk(open_trade.id, open_trade.stop_loss_price, open_trade.take_profit_price, market_price, occurred_at)
+            risk_close = self._maybe_close_from_risk(open_trade.id, open_trade.stop_loss_price, open_trade.take_profit_price, market_price, occurred_at, atr)
             if risk_close is not None:
                 return risk_close
             if signal.action == "SELL":
-                trade = self.repository.close_trade(open_trade.id, market_price, "signal_sell", occurred_at)
-                pnl = ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
+                trade = self.repository.close_trade(
+                    open_trade.id, market_price, "signal_sell", occurred_at,
+                    commission_pct=self.commission_pct, slippage_pct=self.slippage_pct,
+                )
+                pnl = getattr(trade, "realized_pnl_net", None) or ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
                 return ExecutionResult("SELL", f"Closed trade #{trade.id} with pnl {pnl:.2f}", closed_trade=trade)
             return ExecutionResult("HOLD", "Open trade already active")
 
@@ -94,9 +101,9 @@ class PaperOrderManager:
             return ExecutionResult("HOLD", f"Max open trades ({self.max_open_trades}) reached")
 
         daily_pnl = self.repository.realized_pnl_since(_start_of_today_utc())
-        capital_start = self.initial_capital
-        if capital_start > 0 and daily_pnl < 0:
-            loss_pct = -daily_pnl / capital_start
+        equity = self.current_capital()
+        if equity > 0 and daily_pnl < 0:
+            loss_pct = -daily_pnl / equity
             if loss_pct >= self.max_daily_loss_pct:
                 return ExecutionResult("HOLD", f"Daily loss limit reached ({loss_pct:.1%})")
 
@@ -157,13 +164,37 @@ class PaperOrderManager:
         take_profit_price: float,
         market_price: float,
         occurred_at: datetime,
+        atr: float | None = None,
     ) -> ExecutionResult | None:
         if market_price <= stop_loss_price:
-            trade = self.repository.close_trade(trade_id, stop_loss_price, "stop_loss", occurred_at)
-            pnl = ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
+            trade = self.repository.close_trade(
+                trade_id, stop_loss_price, "stop_loss", occurred_at,
+                commission_pct=self.commission_pct, slippage_pct=self.slippage_pct,
+            )
+            pnl = getattr(trade, "realized_pnl_net", None) or ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
             return ExecutionResult("SELL", f"Stop loss triggered on trade #{trade.id} pnl {pnl:.2f}", closed_trade=trade)
         if market_price >= take_profit_price:
-            trade = self.repository.close_trade(trade_id, take_profit_price, "take_profit", occurred_at)
-            pnl = ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
+            trade = self.repository.close_trade(
+                trade_id, take_profit_price, "take_profit", occurred_at,
+                commission_pct=self.commission_pct, slippage_pct=self.slippage_pct,
+            )
+            pnl = getattr(trade, "realized_pnl_net", None) or ((trade.exit_price or 0) - trade.entry_price) * trade.quantity
             return ExecutionResult("SELL", f"Take profit triggered on trade #{trade.id} pnl {pnl:.2f}", closed_trade=trade)
+            
+        if atr is not None and atr > 0:
+            from strategy.risk import calculate_trailing_stop
+            scale = (interval_minutes(self.interval) / 60.0) ** 0.5
+            new_sl = calculate_trailing_stop(
+                current_price=market_price,
+                highest_price_since_entry=market_price,
+                lowest_price_since_entry=market_price,
+                current_stop_loss=stop_loss_price,
+                atr=atr,
+                action="BUY",
+                atr_mult=1.5 * scale,
+            )
+            # Como solo tenemos BUYS en este script, aseguramos que el Trailing Suba
+            if new_sl > stop_loss_price and new_sl < market_price:
+                self.repository.update_trade_stop_loss(trade_id, new_sl)
+
         return None

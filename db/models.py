@@ -40,6 +40,7 @@ class PaperTrade(Base):
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     close_reason: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    realized_pnl_net: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class SignalEvent(Base):

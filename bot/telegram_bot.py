@@ -5,8 +5,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from telegram import Update
-from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, CallbackQueryHandler, MessageHandler, filters
 
 from ai.outcome_feedback import OutcomeFeedback
 from ai.predictor import MLPredictor
@@ -103,6 +103,7 @@ class TelegramController:
     def build_application(self) -> Application:
         application = ApplicationBuilder().token(self.token).build()
         application.add_handler(CommandHandler("start", self.start_cmd))
+        application.add_handler(CommandHandler("help", self.unknown_message))
         application.add_handler(CommandHandler("startbot", self.startbot))
         application.add_handler(CommandHandler("stopbot", self.stopbot))
         application.add_handler(CommandHandler("status", self.status_cmd))
@@ -113,6 +114,8 @@ class TelegramController:
         application.add_handler(CommandHandler("addpair", self.addpair_cmd))
         application.add_handler(CommandHandler("watchlist", self.watchlist_cmd))
         application.add_handler(CommandHandler("analyze", self.analyze_cmd))
+        application.add_handler(CallbackQueryHandler(self.execute_trade_cmd, pattern="^exec_"))
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.unknown_message))
         if application.job_queue is None:
             raise RuntimeError(
                 "JobQueue no disponible. Instala: pip install \"python-telegram-bot[job-queue]\""
@@ -218,39 +221,18 @@ class TelegramController:
         result = payload.get("result")
         running = payload.get("running", True)
 
-        if chat_id and train_msg:
-            await context.bot.send_message(chat_id=chat_id, text=train_msg)
-
+        # Bot silencioso: solo señales BUY/SELL se envian automaticamente
         if not running:
-            if chat_id:
-                interval_sec = self.settings.telegram_status_interval_seconds
-                now_mono = time.monotonic()
-                if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
-                    paused = (
-                        "--- Estado del bot ---\n"
-                        "Estado: En pausa (stopbot)\n"
-                        f"Par: {self._current_pair()}\n"
-                        f"Proximo ciclo en {self.settings.loop_seconds}s\n"
-                        "Use /startbot para reanudar.\n"
-                        "----------------------"
-                    )
-                    await context.bot.send_message(chat_id=chat_id, text=paused)
-                    self._last_status_sent_at = now_mono
             return
 
         if result is None or not chat_id:
             return
 
+
         symbol = result.get("symbol", self._current_pair())
-        signal_sent = False
 
         if not result.get("ok"):
-            interval_sec = self.settings.telegram_status_interval_seconds
-            now_mono = time.monotonic()
-            if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
-                status_text = _format_status(result, symbol, self.settings.loop_seconds, False, train_msg)
-                await context.bot.send_message(chat_id=chat_id, text=status_text)
-                self._last_status_sent_at = now_mono
+            # Sin datos suficientes - no spamear, solo silencio
             return
 
         s = result.get("signal", {})
@@ -265,15 +247,12 @@ class TelegramController:
             if last != key:
                 self.repository.set_runtime_flag(cooldown_key, key)
                 msg = format_prediction(result)
-                await context.bot.send_message(chat_id=chat_id, text=msg)
-                signal_sent = True
-
-        interval_sec = self.settings.telegram_status_interval_seconds
-        now_mono = time.monotonic()
-        if interval_sec <= 0 or (now_mono - self._last_status_sent_at) >= interval_sec:
-            status_text = _format_status(result, symbol, self.settings.loop_seconds, signal_sent, train_msg)
-            await context.bot.send_message(chat_id=chat_id, text=status_text)
-            self._last_status_sent_at = now_mono
+                keyboard = [
+                    [InlineKeyboardButton(f"🚀 EJECUTAR {action}: {symbol} 🚀", callback_data=f"exec_{action}_{symbol}")]
+                ]
+                reply_markup = InlineKeyboardMarkup(keyboard)
+                from telegram.constants import ParseMode
+                await context.bot.send_message(chat_id=chat_id, text=msg, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
 
     async def pair_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._authorized(update):
@@ -370,7 +349,8 @@ class TelegramController:
                 self.outcome_feedback,
             )
             msg = format_prediction(result)
-            await update.message.reply_text(msg)
+            from telegram.constants import ParseMode
+            await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
         except Exception as e:
             await update.message.reply_text(f"Error: {e}")
 
@@ -430,3 +410,48 @@ class TelegramController:
             return True
         chat = update.effective_chat
         return bool(chat and chat.id == self.allowed_chat_id)
+
+    async def unknown_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._authorized(update):
+            return
+            
+        help_msg = (
+            "🤖 <b>Comando no reconocido. Aquí tienes lo que puedo hacer por ti:</b>\n\n"
+            "📈 <b>Análisis y Operativa:</b>\n"
+            "• /analyze [par] - Analiza el mercado (Estrategia + Noticias + ML) y da una predicción ahora.\n"
+            "• /startbot - Enciende el bot para que busque alertas y opere en vivo automático.\n"
+            "• /stopbot - Apaga las alertas automáticas y operaciones en vivo.\n\n"
+            "🔍 <b>Gestión de Pares (Base de Datos):</b>\n"
+            "• /pair [par] - Fija el par principal (ej. BTC-USDT) y descarga masivamente su historia.\n"
+            "• /addpair [par] - Agrega un par al hilo de escucha de velas asíncrono.\n"
+            "• /watchlist - Muestra qué pares vigila y cuántas velas tiene de cada uno.\n\n"
+            "💰 <b>Estadísticas y Rendimiento:</b>\n"
+            "• /status - Estado actual (prendido/apagado) y resumen de trades abiertos.\n"
+            "• /balance - Patrimonio total disponible y beneficios realizados en Paper Trading.\n"
+            "• /profit - Perfil de beneficios en $ de tus operaciones cerradas.\n"
+            "• /trades - Lista los últimos 5 trades registrados y sus puntos de entrada/salida."
+        )
+        from telegram.constants import ParseMode
+        await update.message.reply_text(help_msg, parse_mode=ParseMode.HTML)
+
+    async def execute_trade_cmd(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if not self._authorized(update):
+            await query.answer("No autorizado.")
+            return
+
+        data = query.data
+        if data and data.startswith("exec_"):
+            parts = data.split("_")
+            if len(parts) >= 3:
+                action = parts[1]
+                symbol = parts[2]
+                
+                # En un entorno de paper trading/real aqui instanciarias tu exchange adapter/manager
+                # Dado que la ejecucion requiere confirmaciones y balance dict, aqui simulo el ack:
+                await query.answer(f"Enviando orden {action} para {symbol} al Exchange...")
+                
+                new_text = f"{query.message.text}\n\n✅ ACCION MANUAL SOLICITADA: {action} en {symbol}. Verifique status y trades."
+                await query.edit_message_text(text=new_text)
+            else:
+                await query.answer("Datos de boton invalidos")

@@ -135,6 +135,8 @@ def main() -> None:
         tp_atr_mult=1.2,
         sl_atr_mult=0.8,
         barrier_max_bars=120,
+        model_backend=settings.ml_model_backend,
+        use_gpu=settings.ml_use_gpu,
     )
     predictor.load_state(repository)
     outcome_feedback = OutcomeFeedback(repository)

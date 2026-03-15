@@ -11,6 +11,7 @@ from db.models import Base, MlModelState, OhlcvCandle, PaperTrade, RuntimeState,
 
 _ADDED_COLUMNS = (
     ("paper_trades", "entry_signal_id", "INTEGER", "INTEGER"),
+    ("paper_trades", "realized_pnl_net", "REAL", "REAL"),
     ("signal_events", "entry_features_json", "TEXT", "TEXT"),
     ("signal_events", "realized_pnl", "REAL", "REAL"),
     ("signal_events", "outcome_win", "INTEGER", "INTEGER"),
@@ -98,7 +99,13 @@ class TradeRepository:
                     select(PaperTrade).where(PaperTrade.status == "CLOSED", PaperTrade.closed_at >= since)
                 )
             )
-        return sum(((t.exit_price or 0.0) - t.entry_price) * t.quantity for t in rows)
+        total = 0.0
+        for t in rows:
+            if getattr(t, "realized_pnl_net", None) is not None:
+                total += t.realized_pnl_net
+            else:
+                total += ((t.exit_price or 0.0) - t.entry_price) * t.quantity
+        return total
 
     def get_open_trade(self, symbol: str) -> PaperTrade | None:
         with self.session_factory() as session:
@@ -131,12 +138,21 @@ class TradeRepository:
             session.refresh(trade)
             return trade
 
+    def update_trade_stop_loss(self, trade_id: int, new_stop_loss: float) -> None:
+        with self.session_maker() as session:
+            trade = session.execute(select(PaperTrade).where(PaperTrade.id == trade_id)).scalar_one_or_none()
+            if trade and trade.status == "open":
+                trade.stop_loss_price = new_stop_loss
+                session.commit()
+
     def close_trade(
         self,
         trade_id: int,
         exit_price: float,
         reason: str,
         closed_at: datetime | None = None,
+        commission_pct: float = 0.0,
+        slippage_pct: float = 0.0,
     ) -> PaperTrade:
         closed_at = closed_at or datetime.now(UTC)
         with self.session_factory() as session:
@@ -147,12 +163,16 @@ class TradeRepository:
             trade.exit_price = exit_price
             trade.closed_at = closed_at
             trade.close_reason = reason
-            pnl = (exit_price - trade.entry_price) * trade.quantity
-            win = 1 if pnl > 0 else 0
+            pnl_gross = (exit_price - trade.entry_price) * trade.quantity
+            commission = (trade.entry_price * trade.quantity * commission_pct) + (exit_price * trade.quantity * commission_pct)
+            slippage = (trade.entry_price * trade.quantity * slippage_pct) + (exit_price * trade.quantity * slippage_pct)
+            pnl_net = pnl_gross - commission - slippage
+            trade.realized_pnl_net = pnl_net
+            win = 1 if pnl_net > 0 else 0
             if trade.entry_signal_id is not None:
                 sig = session.get(SignalEvent, trade.entry_signal_id)
                 if sig is not None:
-                    sig.realized_pnl = pnl
+                    sig.realized_pnl = pnl_net
                     sig.outcome_win = win
                     sig.outcome_closed_at = closed_at
             session.commit()
@@ -173,7 +193,10 @@ class TradeRepository:
             if trade.status == "OPEN":
                 open_trades += 1
                 continue
-            realized_pnl += ((trade.exit_price or 0.0) - trade.entry_price) * trade.quantity
+            if getattr(trade, "realized_pnl_net", None) is not None:
+                realized_pnl += trade.realized_pnl_net
+            else:
+                realized_pnl += ((trade.exit_price or 0.0) - trade.entry_price) * trade.quantity
         return PerformanceSummary(realized_pnl=realized_pnl, total_trades=len(trades), open_trades=open_trades)
 
     def save_signal_event(

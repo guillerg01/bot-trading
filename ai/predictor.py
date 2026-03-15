@@ -146,6 +146,8 @@ class MLPredictor:
         tp_atr_mult: float = 2.0,
         sl_atr_mult: float = 1.5,
         barrier_max_bars: int = 24,
+        model_backend: str = "auto",
+        use_gpu: bool = False,
     ) -> None:
         self.horizon = horizon
         self.min_samples = min_samples
@@ -153,15 +155,44 @@ class MLPredictor:
         self.tp_atr_mult = tp_atr_mult
         self.sl_atr_mult = sl_atr_mult
         self.barrier_max_bars = barrier_max_bars
+        self.model_backend = (model_backend or "auto").lower()
+        self.use_gpu = use_gpu
         self._model = None
         self._scaler = None
+        self._resolved_backend = "unknown"
 
     def _get_model_and_scaler(self):
+        if self.model_backend in {"auto", "xgboost", "xgb"}:
+            try:
+                from xgboost import XGBClassifier
+                from sklearn.preprocessing import StandardScaler
+
+                device = "cuda" if self.use_gpu else "cpu"
+                self._resolved_backend = f"xgboost:{device}"
+                return (
+                    XGBClassifier(
+                        n_estimators=300,
+                        max_depth=4,
+                        learning_rate=0.05,
+                        subsample=0.9,
+                        colsample_bytree=0.9,
+                        objective="binary:logistic",
+                        eval_metric="logloss",
+                        tree_method="hist",
+                        device=device,
+                        random_state=42,
+                    ),
+                    StandardScaler(),
+                )
+            except ImportError:
+                if self.model_backend in {"xgboost", "xgb"}:
+                    print("[ML] xgboost no instalado; fallback a sklearn")
         try:
             from sklearn.linear_model import LogisticRegression
             from sklearn.preprocessing import StandardScaler
         except ImportError:
             return None, None
+        self._resolved_backend = "sklearn:logreg"
         return (
             LogisticRegression(max_iter=800, random_state=42, class_weight="balanced"),
             StandardScaler(),
@@ -239,11 +270,47 @@ class MLPredictor:
                     X.append(vec + [1.0])
                     y.append(0)
             X_scaled = scaler.fit_transform(X)
-            model.fit(X_scaled, y)
-            self._model = model
+            
+            # WFV (Walk-Forward Validation) and Hyperparameter Tuning
+            from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
+            
+            # Use TimeSeriesSplit to avoid Data Leakage from future into past
+            tscv = TimeSeriesSplit(n_splits=3)
+            
+            if "xgb" in self._resolved_backend:
+                param_grid = {
+                    "max_depth": [3, 4, 5, 6],
+                    "learning_rate": [0.01, 0.05, 0.1],
+                    "n_estimators": [100, 200, 300],
+                    "subsample": [0.8, 0.9, 1.0],
+                    "colsample_bytree": [0.7, 0.8, 0.9],
+                }
+                n_jobs = 1  # Safe default for XGBoost
+                n_iter_search = 5
+            else:
+                param_grid = {
+                    "C": [0.01, 0.1, 1.0, 10.0],
+                    "max_iter": [500, 800, 1000]
+                }
+                n_jobs = -1 # All cores for simpler models
+                n_iter_search = 8
+
+            print(f"[ML] Running Walk-Forward CV across {n_iter_search} iterations...")
+            search = RandomizedSearchCV(
+                estimator=model,
+                param_distributions=param_grid,
+                n_iter=n_iter_search,
+                cv=tscv,
+                scoring="neg_log_loss",
+                n_jobs=n_jobs,
+                random_state=42
+            )
+            
+            search.fit(X_scaled, y)
+            self._model = search.best_estimator_
             self._scaler = scaler
             self._fit_used_penalty_feature = outcome_feedback is not None
-            print(f"[ML] fit: OK samples={len(X)} features={feat_len}")
+            print(f"[ML] fit: OK samples={len(X)} features={feat_len} backend={self._resolved_backend} best_params={search.best_params_}")
             return True
         except Exception as e:
             print(f"[ML] fit ERROR: {e}")
@@ -285,6 +352,9 @@ class MLPredictor:
                 "model": self._model,
                 "scaler": self._scaler,
                 "use_penalty_feature": getattr(self, "_fit_used_penalty_feature", False),
+                "model_backend": self.model_backend,
+                "resolved_backend": self._resolved_backend,
+                "use_gpu": self.use_gpu,
             }
             model_blob = pickle.dumps(payload)
             scaler_blob = pickle.dumps(self._scaler)
@@ -309,6 +379,9 @@ class MLPredictor:
                 self._model = data["model"]
                 self._scaler = data["scaler"]
                 self._fit_used_penalty_feature = data.get("use_penalty_feature", False)
+                self.model_backend = data.get("model_backend", self.model_backend)
+                self._resolved_backend = data.get("resolved_backend", self._resolved_backend)
+                self.use_gpu = bool(data.get("use_gpu", self.use_gpu))
             else:
                 self._model = data
                 self._scaler = pickle.loads(scaler_blob)

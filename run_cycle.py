@@ -17,7 +17,7 @@ from trading.exchange_api import ExchangeAdapter
 from trading.order_manager import PaperOrderManager
 
 MAX_CANDLES_PER_REQUEST = 1000
-TARGET_STORED_CANDLES = 2000
+TARGET_STORED_CANDLES = 20000
 
 
 def _current_symbol(repository: TradeRepository, settings: AppSettings) -> str:
@@ -65,24 +65,37 @@ def data_collect_and_train(
     message = None
     min_required = predictor.min_samples + predictor.horizon + 60 if predictor else 0
     if predictor is not None and n_stored >= min_required:
+        last_train_time_str = repository.get_runtime_flag("last_ml_train_time")
+        last_train_time = float(last_train_time_str) if last_train_time_str else 0.0
+        now = time.time()
+        should_train = (now - last_train_time) >= settings.ml_retrain_interval_seconds or not predictor.is_fitted
+        
         last_train_count_str = repository.get_runtime_flag("last_ml_train_count")
         last_n = int(last_train_count_str) if last_train_count_str.isdigit() else 0
         has_new_candles = n_stored > last_n
-        print(f"[ML] entrenando con {n_stored} velas (min_required={min_required}, last_n={last_n})")
-        stored = repository.get_candles(symbol, settings.interval, limit=n_stored)
-        closes = [r[4] for r in stored]
-        highs = [r[2] for r in stored]
-        lows = [r[3] for r in stored]
-        volumes = [r[5] for r in stored]
-        if predictor.fit(closes, volumes, highs, lows, outcome_feedback=outcome_feedback):
-            repository.set_runtime_flag("last_ml_train_count", str(n_stored))
-            repository.set_runtime_flag("last_ml_train_symbol", symbol)
-            ok = predictor.save_state(repository, symbol, settings.interval)
-            print(f"[ML] modelo guardado en BD: {'OK' if ok else 'FAIL'}")
-            if has_new_candles:
-                message = f"ML reentrenado: {symbol} | {n_stored} velas en DB (+{n_stored - last_n} nuevas) | modelo guardado."
+        
+        if should_train:
+            max_train = getattr(settings, "max_candles_for_ml_training", 12000)
+            n_train = min(n_stored, max_train)
+            print(f"[ML] entrenando con {n_train} velas (de {n_stored} en DB, max_train={max_train}, last_n={last_n})")
+            stored = repository.get_candles(symbol, settings.interval, limit=n_train)
+            closes = [r[4] for r in stored]
+            highs = [r[2] for r in stored]
+            lows = [r[3] for r in stored]
+            volumes = [r[5] for r in stored]
+            
+            if predictor.fit(closes, volumes, highs, lows, outcome_feedback=outcome_feedback):
+                repository.set_runtime_flag("last_ml_train_time", str(now))
+                repository.set_runtime_flag("last_ml_train_count", str(n_stored))
+                repository.set_runtime_flag("last_ml_train_symbol", symbol)
+                ok = predictor.save_state(repository, symbol, settings.interval)
+                print(f"[ML] modelo guardado en BD: {'OK' if ok else 'FAIL'}")
+                if has_new_candles:
+                    message = f"ML reentrenado: {symbol} | {n_stored} velas en DB (+{n_stored - last_n} nuevas) | modelo guardado."
+            else:
+                print(f"[ML] fit() retorno False (no se guardo modelo)")
         else:
-            print(f"[ML] fit() retorno False (no se guardo modelo)")
+            print(f"[ML] salto entrenamiento. Faltan {(settings.ml_retrain_interval_seconds - (now - last_train_time)):.0f}s para el proximo. Velas={n_stored}")
     elif predictor is not None:
         print(f"[ML] sin entrenar: n_stored={n_stored} < min_required={min_required}")
     return message
@@ -93,7 +106,7 @@ def backfill_candles(
     exchange: ExchangeAdapter,
     repository: TradeRepository,
     symbol: str,
-    total_wanted: int = 3000,
+    total_wanted: int = 20000,
 ) -> int:
     interval = settings.interval
     limit_per_batch = MAX_CANDLES_PER_REQUEST
@@ -257,6 +270,8 @@ def run_paper_cycle(
             max_daily_loss_pct=settings.max_daily_loss_pct,
             cooldown_after_loss_minutes=settings.cooldown_after_loss_minutes,
             interval=settings.interval,
+            commission_pct=settings.commission_pct,
+            slippage_pct=settings.slippage_pct,
         )
         result = manager.process_signal(
             symbol=symbol,
@@ -271,7 +286,7 @@ def run_paper_cycle(
             t = result.closed_trade
             if t.entry_signal_id is not None and outcome_feedback is not None:
                 outcome_feedback.record_outcome(t.entry_signal_id)
-            pnl = ((t.exit_price or 0) - t.entry_price) * t.quantity
+            pnl = getattr(t, "realized_pnl_net", None) or ((t.exit_price or 0) - t.entry_price) * t.quantity
             if pnl < 0 and t.closed_at is not None:
                 repository.set_runtime_flag(f"last_loss_at_{symbol}", str(t.closed_at.timestamp()))
 

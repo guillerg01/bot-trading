@@ -41,6 +41,9 @@ class AppSettings:
     ml_retrain_interval_seconds: int
     candle_fetch_interval_seconds: int
     max_candles_backfill: int
+    max_candles_for_ml_training: int
+    ml_model_backend: str
+    ml_use_gpu: bool
     prediction_only_mode: bool
     min_alert_score: float
     min_strategy_score: float
@@ -86,6 +89,9 @@ def load_settings() -> AppSettings:
         ml_retrain_interval_seconds=int(os.getenv("ML_RETRAIN_INTERVAL_SECONDS", "60")),
         candle_fetch_interval_seconds=int(os.getenv("CANDLE_FETCH_INTERVAL_SECONDS", "60")),
         max_candles_backfill=int(os.getenv("MAX_CANDLES_BACKFILL", "50000")),
+        max_candles_for_ml_training=int(os.getenv("MAX_CANDLES_FOR_ML_TRAINING", "12000")),
+        ml_model_backend=os.getenv("ML_MODEL_BACKEND", "auto").lower(),
+        ml_use_gpu=os.getenv("ML_USE_GPU", "true").lower() in {"1", "true", "yes", "on"},
         prediction_only_mode=os.getenv("PREDICTION_ONLY_MODE", "true").lower() in {"1", "true", "yes", "on"},
         min_alert_score=float(os.getenv("MIN_ALERT_SCORE", "0.58")),
         min_strategy_score=float(os.getenv("MIN_STRATEGY_SCORE", "0.52")),

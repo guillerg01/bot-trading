@@ -82,7 +82,9 @@ def evaluate_signal(
     bearish_cross = prev_macd >= prev_signal and current_macd < current_signal
     trend_up = ema20 > ema50
     trend_down = ema20 < ema50
-    adx_strong = adx is not None and adx > 20
+    adx_value = adx if adx is not None else 0.0
+    trending_market = adx_value > 25
+    ranging_market = adx_value < 20
     rsi_not_overbought = rsi14 < 70
     rsi_not_oversold = rsi14 > 30
     price_near_lower_bb = bb_lower_last is not None and close_last <= bb_lower_last * 1.02
@@ -92,32 +94,76 @@ def evaluate_signal(
     price_above_ema20 = close_last > ema20
     price_below_ema20 = close_last < ema20
 
-    buy_checks = {
+    # Ranging conditions (Mean Reversion)
+    ranging_buy_checks = {
         "RSI oversold (<40)": rsi14 < 40,
-        "RSI not overbought (<65)": rsi_not_overbought,
-        "MACD bullish cross": bullish_cross,
-        "EMA20 above EMA50": trend_up,
-        "Volume spike": volume_spike,
-        "ADX trend (>22)": adx_strong,
         "Bollinger near lower band": price_near_lower_bb,
         "Stochastic oversold (<25)": stoch_oversold,
-        "Price above EMA20": price_above_ema20,
     }
-    sell_checks = {
+    ranging_sell_checks = {
         "RSI overbought (>60)": rsi14 > 60,
-        "RSI not oversold (>35)": rsi_not_oversold,
-        "MACD bearish cross": bearish_cross,
-        "EMA20 below EMA50": trend_down,
-        "Volume spike": volume_spike,
-        "ADX trend (>22)": adx_strong,
         "Bollinger near upper band": price_near_upper_bb,
         "Stochastic overbought (>75)": stoch_overbought,
+    }
+
+    # Trending conditions (Trend Following)
+    trending_buy_checks = {
+        "MACD bullish cross": bullish_cross,
+        "EMA20 above EMA50": trend_up,
+        "Price above EMA20": price_above_ema20,
+    }
+    trending_sell_checks = {
+        "MACD bearish cross": bearish_cross,
+        "EMA20 below EMA50": trend_down,
         "Price below EMA20": price_below_ema20,
     }
 
-    strategy_buy = sum(1 for is_true in buy_checks.values() if is_true) / len(buy_checks)
-    strategy_sell = sum(1 for is_true in sell_checks.values() if is_true) / len(sell_checks)
+    # Universal conditions (Applicable to both)
+    universal_buy_checks = {
+        "Volume spike": volume_spike,
+        "RSI not overbought (<70)": rsi_not_overbought,
+    }
+    universal_sell_checks = {
+        "Volume spike": volume_spike,
+        "RSI not oversold (>30)": rsi_not_oversold,
+    }
 
+    buy_score_trend = sum(trending_buy_checks.values()) / max(1, len(trending_buy_checks))
+    buy_score_uni = sum(universal_buy_checks.values()) / max(1, len(universal_buy_checks))
+    buy_score_range = sum(ranging_buy_checks.values()) / max(1, len(ranging_buy_checks))
+
+    sell_score_trend = sum(trending_sell_checks.values()) / max(1, len(trending_sell_checks))
+    sell_score_uni = sum(universal_sell_checks.values()) / max(1, len(universal_sell_checks))
+    sell_score_range = sum(ranging_sell_checks.values()) / max(1, len(ranging_sell_checks))
+
+    buy_reasons = []
+    sell_reasons = []
+
+    if trending_market:
+        strategy_buy = buy_score_trend * 0.6 + buy_score_uni * 0.3 + buy_score_range * 0.1
+        strategy_sell = sell_score_trend * 0.6 + sell_score_uni * 0.3 + sell_score_range * 0.1
+        buy_reasons.extend([k for k, v in trending_buy_checks.items() if v])
+        sell_reasons.extend([k for k, v in trending_sell_checks.items() if v])
+        buy_reasons.append(f"Trending Market (ADX: {adx_value:.1f})")
+        sell_reasons.append(f"Trending Market (ADX: {adx_value:.1f})")
+    elif ranging_market:
+        strategy_buy = buy_score_range * 0.6 + buy_score_uni * 0.3 + buy_score_trend * 0.1
+        strategy_sell = sell_score_range * 0.6 + sell_score_uni * 0.3 + sell_score_trend * 0.1
+        buy_reasons.extend([k for k, v in ranging_buy_checks.items() if v])
+        sell_reasons.extend([k for k, v in ranging_sell_checks.items() if v])
+        buy_reasons.append(f"Ranging Market (ADX: {adx_value:.1f})")
+        sell_reasons.append(f"Ranging Market (ADX: {adx_value:.1f})")
+    else:
+        strategy_buy = buy_score_range * 0.4 + buy_score_trend * 0.4 + buy_score_uni * 0.2
+        strategy_sell = sell_score_range * 0.4 + sell_score_trend * 0.4 + sell_score_uni * 0.2
+        buy_reasons.extend([k for k, v in ranging_buy_checks.items() if v])
+        buy_reasons.extend([k for k, v in trending_buy_checks.items() if v])
+        sell_reasons.extend([k for k, v in ranging_sell_checks.items() if v])
+        sell_reasons.extend([k for k, v in trending_sell_checks.items() if v])
+        buy_reasons.append(f"Transitional Market (ADX: {adx_value:.1f})")
+        sell_reasons.append(f"Transitional Market (ADX: {adx_value:.1f})")
+
+    # Hard filters
     if not rsi_not_overbought:
         strategy_buy = 0.0
     if not rsi_not_oversold:
@@ -160,27 +206,25 @@ def evaluate_signal(
         "bb_upper": float(bb_upper_last) if bb_upper_last is not None else 0.0,
     }
 
-    n_buy = sum(1 for v in buy_checks.values() if v)
-    n_sell = sum(1 for v in sell_checks.values() if v)
     ml_supports_buy = ml_prob_up is None or ml_prob_up > 0.55
     ml_supports_sell = ml_prob_up is None or ml_prob_up < 0.45
 
-    if buy_score >= 0.62 or (buy_score >= 0.54 and n_buy >= 5 and ml_supports_buy):
+    if buy_score >= 0.65 or (buy_score >= 0.55 and len(buy_reasons) >= 3 and ml_supports_buy):
         return Signal(
             action="BUY",
             score=buy_score,
             strategy_score=strategy_buy,
-            reasons=[reason for reason, is_true in buy_checks.items() if is_true],
+            reasons=buy_reasons,
             indicators=indicators,
             sentiment_score=sentiment_score,
             ml_prob_up=ml_prob_up,
         )
-    if sell_score >= 0.60 or (sell_score >= 0.52 and n_sell >= 5 and ml_supports_sell):
+    if sell_score >= 0.65 or (sell_score >= 0.55 and len(sell_reasons) >= 3 and ml_supports_sell):
         return Signal(
             action="SELL",
             score=sell_score,
             strategy_score=strategy_sell,
-            reasons=[reason for reason, is_true in sell_checks.items() if is_true],
+            reasons=sell_reasons,
             indicators=indicators,
             sentiment_score=sentiment_score,
             ml_prob_up=ml_prob_up,
@@ -189,7 +233,7 @@ def evaluate_signal(
         action="HOLD",
         score=max(buy_score, sell_score),
         strategy_score=max(strategy_buy, strategy_sell),
-        reasons=["No edge strong enough in current candle"],
+        reasons=["No edge strong enough in current candle / Market Regime Filtered"],
         indicators=indicators,
         sentiment_score=sentiment_score,
         ml_prob_up=ml_prob_up,
