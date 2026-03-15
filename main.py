@@ -1,8 +1,22 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import json
 from dataclasses import asdict
+from datetime import datetime
+
+
+# ── Timestamps globales en consola ─────────────────────────────────────────
+_original_print = builtins.print
+
+def _timestamped_print(*args, **kwargs):
+    now = datetime.now().strftime("%H:%M:%S")
+    _original_print(f"[{now}]", *args, **kwargs)
+
+builtins.print = _timestamped_print
+# ───────────────────────────────────────────────────────────────────────────
+
 
 from ai.outcome_feedback import OutcomeFeedback
 from ai.predictor import MLPredictor
